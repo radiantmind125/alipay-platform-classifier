@@ -19,6 +19,13 @@ v2 改了什么(只改"金额在哪一行、这页判不判", 量法和门槛没
        和 AmountYCheck 找的是同一摞(第 1~3 步一样; 名字、交易成功要是深灰字也一样; 不看名字高矮和间距)。
        别家页面金额下面直接是 当前状态 / 交易卡号 一类左对齐的行, 或者上面不是居中的名字, 对不上。
        对上了就在那一摞的金额那一行里找金额(同样跳过彩色行), 然后照常量负号。
+     服务器 11 月白图第一轮(195,078 张)新抓 33 张, 一张张看过: 13 张是改过金额的 账单详情(纯黑数字、换了字体、
+     负号加长), 另外 20 张是别家页面也对上了那一摞 —— 银行 app 的 收支详情(整页白底, 名字 / 金额 / 余额¥ 也居中)18 张、
+     网商银行·账单详情("- ¥ 99.99")1 张、没卡片的 "-¥299.98" 1 张。所以按那一摞判的再加两条(位置范围里的不变):
+       a. 那一摞的金额行左边要是 灰底白卡片: 左页边 [0.4%W, 1.8%W) 中性浅灰(支付宝 245), 卡片里面 [5%W, 10%W)
+          白(255)。本机 160 张这种页、两张假图全是 245 / 255; 收支详情 整页白。只看左边: 安卓右边常有滚动条。
+       b. 负号右边下一个字(高 >= 0.5 中位高)离负号 <= 0.5 个数字宽。真图(服务器小图 + 本机约 1,500 张)最多 0.36;
+          网商银行 "- ¥ 99.99" 0.65 以上。
 
 做法(和 C# 一步一步对应, 改一边要同步改另一边)
 ----------------------------------------------
@@ -26,10 +33,11 @@ v2 改了什么(只改"金额在哪一行、这页判不判", 量法和门槛没
 2. 找金额行: 0.08H~0.55H 里 灰度 <= 139 的 8 连通块(面积 >= 20, 高 0.02H~0.22H, 宽 <= 0.5W), 按竖直重叠聚成行,
    取 块数 >= 2、横跨 >= 0.1W 的行里 中位高(排序后第 n/2 个)最高的一行; v2 跳过彩色行。
 3. 位置闸: 金额行中心 / 图高 在 [0.235, 0.280] 里 -> 判。
-   v2: 不在(或者第 2 步没找到)-> 找 账单详情 那一摞, 找到了就只在那一摞金额那条行带里(行的上下中点落在里面)重找第 2 步,
-   找到就判; 都不行 -> 不判。
+   v2: 不在(或者第 2 步没找到)-> 找 账单详情 那一摞, 找到了还要左边是灰底白卡片(上面 a), 然后只在那一摞金额那条
+   行带里(行的上下中点落在里面)重找第 2 步, 找到就判; 都不行 -> 不判。
 4. 金额行外扩后 Otsu 二值化, 取块; 数字(高 > 0.75 中位高、宽 < 1.5 高)、负号(宽 >= 1.5 高、高 <= 0.45 中位高);
    去掉贴边的块、去掉 ¥; 数字高度齐、宽度差不多、宽高比 0.45~0.75; 负号宽比 = 最左那个横条宽 / 数字中位宽。
+   数字高 < 60 不判; v2 按那一摞判的, 负号右边下一个字隔得太开(上面 b)不判。
 
 返回 v: 0 判不了 / 1 正常 / 2 可疑(和别的检查一样)。
 
@@ -53,7 +61,7 @@ import random  # noqa: E402
 import re  # noqa: E402
 import sys  # noqa: E402
 import time  # noqa: E402
-from decimal import Decimal, ROUND_HALF_UP  # noqa: E402
+from decimal import Decimal, ROUND_HALF_EVEN  # noqa: E402
 
 import numpy as np  # noqa: E402
 
@@ -70,6 +78,13 @@ ST_INK = 200                # min(B, G, R) < 200 算墨
 ST_DARK = 160               # 金额要深色: min < 160
 ST_NEUTRAL = 40             # 中性: max - min < 40
 ST_TEXT_DARK = 110          # 名字 / 交易成功 的深灰字: min < 110 且中性
+# v2 账单详情 那一摞还要是 灰底白卡片(服务器 11 月第一轮: 银行 app 收支详情 页没有卡片, 整页白)
+CARD_BG_LO, CARD_BG_HI = 236, 250   # 左页边(0.4%W~1.8%W)的底色: 下中位 min >= 236、max <= 250(支付宝是 245)
+CARD_BG_NEUTRAL = 6                 # 页边是中性灰: max - min 的下中位差 <= 6
+CARD_WHITE = 251                    # 卡片里面(5%W~10%W): 下中位 min >= 251(支付宝是 255)
+CARD_STEP = 4                       # 卡片里面要比页边亮 >= 4
+NEXT_GAP_MAX = 0.5                  # v2 按那一摞判时: 负号右边下一个字的空隙 <= 0.5 个数字宽(真图最多 0.36;
+                                    #   网商银行 "- ¥ 99.99" 0.65 以上)
 
 IPHONE_SIZES = {
     (640, 1136), (750, 1334), (1242, 2208), (828, 1792), (1125, 2436), (1242, 2688), (1170, 2532),
@@ -79,9 +94,10 @@ UPLOAD_DAY = re.compile(r"_([0-9]{8})[0-9]{6}\.")
 
 
 def fmt(x, nd):
-    """C# 的 ToString("F<nd>"): 按二进制精确值四舍五入, 一半时远离 0(Python 的 format 是一半时取偶)"""
+    """C# (.NET 8) 的 ToString("F<nd>"): 按二进制精确值舍入, 正好一半时取偶
+    (实测 0.28125 -> 0.2812、58.5 -> 58、59.5 -> 60; 原先写成一半进位, 只是以前没碰到正好一半的值)"""
     q = Decimal(1).scaleb(-nd)
-    return str(Decimal(float(x)).quantize(q, rounding=ROUND_HALF_UP))
+    return str(Decimal(float(x)).quantize(q, rounding=ROUND_HALF_EVEN))
 
 
 def _median(xs):
@@ -276,6 +292,37 @@ def find_stack(img):
     return None
 
 
+def _lowmed(v):
+    """uint8 数组的下中位数(第 (n+1)//2 小的值), 用直方图算, C# 一样"""
+    c = np.cumsum(np.bincount(v.ravel(), minlength=256))
+    return int(np.searchsorted(c, (v.size + 1) // 2))
+
+
+def card_ok(img, band):
+    """v2: 账单详情 那一摞的金额行带 [上, 下) 左边是不是 灰底白卡片:
+    左页边 [0.4%W, 1.8%W) 是中性浅灰(支付宝 245), 卡片里面 [5%W, 10%W) 是白(255)。
+    只看左边: 安卓截图右边常有滚动条(本机 6 张右页边被滚动条盖住, 183~229)。
+    银行 app 的 收支详情 整页白, 没有卡片 -> False。灰度图入参时 min = max = 灰度。"""
+    H, W = img.shape[:2]
+    a, b = band
+    if b <= a:
+        return False
+    m0, m1 = W * 4 // 1000, W * 18 // 1000
+    i0, i1 = W * 5 // 100, W * 10 // 100
+    if m1 <= m0 or i1 <= i0:
+        return False
+    if img.ndim == 2:
+        mn = mx = img[a:b, :i1]
+    else:
+        sub = img[a:b, :i1, :3]
+        mn, mx = sub.min(axis=2), sub.max(axis=2)
+    bg_lo, bg_hi = _lowmed(mn[:, m0:m1]), _lowmed(mx[:, m0:m1])
+    inner = _lowmed(mn[:, i0:i1])
+    if not (CARD_BG_LO <= bg_lo and bg_hi <= CARD_BG_HI and bg_hi - bg_lo <= CARD_BG_NEUTRAL):
+        return False
+    return inner >= CARD_WHITE and inner - bg_hi >= CARD_STEP
+
+
 def measure_row(gray, box):
     """金额行里量负号。返回 dict: 量到了有 bar / mh / ...; 没量到有 fail(和 C# 的理由一样)"""
     import cv2
@@ -350,6 +397,11 @@ def measure_row(gray, box):
     bar = sorted(bars, key=lambda k: (k[0], k[1], k[2]))[0]
     out.update(bar=bar[2] / mw, mh=mh, mw=mw, ar=ar, ndig=len(digits),
                bar_box=(cx0 + bar[0], cy0 + bar[1], bar[2], bar[3]))
+    # v2: 负号右边下一个字(高 >= 0.5 中位高, 不管是不是数字)离负号多远, 像素。
+    #     不能用上面剔过 ¥ 的数字: -2,000.00 的 "2" 后面是逗号, 会被当成 ¥ 剔掉
+    nxt = sorted((k for k in glyphs if k[0] > bar[0] and 2 * k[3] >= med_h), key=lambda k: (k[0], k[1], k[2]))
+    if nxt:
+        out["next_gap_px"] = nxt[0][0] - (bar[0] + bar[2])
     return out
 
 
@@ -383,10 +435,13 @@ def check(img, ver=2):
     if box is not None:
         r.update(box=box[:4], skipped=box[4], amt_y=amt_y)
     if not in_window and ver >= 2:
-        # v2: 范围外 / 没找到, 看是不是 账单详情 那一摞
+        # v2: 范围外 / 没找到, 看是不是 账单详情 那一摞, 并且左边是 灰底白卡片
         stack = find_stack(img)
         r["stack"] = stack
-        box2 = pick_row(rows, gray, col, stack) if (rows and stack) else None
+        card = stack is not None and card_ok(img, stack)
+        if stack is not None:
+            r["card"] = int(card)
+        box2 = pick_row(rows, gray, col, stack) if (rows and card) else None
         if box2 is not None:
             box = box2
             amt_y = ((box[1] + box[3]) / 2.0) / H
@@ -407,6 +462,8 @@ def check(img, ver=2):
             r["reason"] = f"金额行位置 {fmt(amt_y, 3)} 不在支付宝账单详情页的范围内, 不判"
         elif r.get("stack") is None:
             r["reason"] = f"金额行位置 {fmt(amt_y, 3)} 不在支付宝账单详情页的范围内, 也不是账单详情那种排版, 不判"
+        elif not r.get("card"):
+            r["reason"] = "那一摞左边不是账单详情的灰底白卡片(像银行 app 的收支详情), 不判"
         else:
             r["reason"] = "账单详情那一摞的金额那一行里找不到金额"
         return r
@@ -414,8 +471,14 @@ def check(img, ver=2):
         r["reason"] = m["fail"]
         return r
     r.update(bar=m["bar"], mh=m["mh"], mw=m["mw"], ar=m["ar"], ndig=m["ndig"], bar_box=m["bar_box"], measured=1)
+    if "next_gap_px" in m:
+        r["next_gap"] = m["next_gap_px"] / m["mw"]
     if m["mh"] < MIN_DIGIT_HEIGHT:
         r["reason"] = f"数字高 {fmt(m['mh'], 0)} < {MIN_DIGIT_HEIGHT}, 判不准所以不判"
+        return r
+    if r.get("by_stack") and not ("next_gap_px" in m and m["next_gap_px"] <= NEXT_GAP_MAX * m["mw"]):
+        r["gap_stop"] = 1
+        r["reason"] = "负号和后面的字隔得太开(像 - ¥ 99.99 这种别家页面), 不判"
         return r
     if m["bar"] >= THRESHOLD or m["bar"] < THRESHOLD_LOW:
         r["v"] = 2
@@ -435,7 +498,8 @@ def read_bgr(path):
 
 COLS = ["path", "err", "W", "H", "iphone", "blue", "merchant",
         "v1", "r1", "box1", "amty1", "raw_bar1", "raw_mh1", "raw_fail1",
-        "v2", "r2", "box2", "amty2", "raw_bar2", "raw_mh2", "raw_fail2", "skip2", "stack2", "by_stack2", "bar_box2", "sec"]
+        "v2", "r2", "box2", "amty2", "raw_bar2", "raw_mh2", "raw_fail2", "skip2", "stack2", "by_stack2",
+        "card2", "next_gap2", "gap_stop2", "bar_box2", "sec"]
 
 
 def _init_worker():
@@ -444,12 +508,14 @@ def _init_worker():
 
 
 _CROPS = ""
+_ORIG = ""
 
 
-def _init_crops(crops):
-    global _CROPS
+def _init_crops(crops, orig=""):
+    global _CROPS, _ORIG
     _init_worker()
     _CROPS = crops
+    _ORIG = orig
 
 
 def _raw_flag(r):
@@ -459,14 +525,19 @@ def _raw_flag(r):
 
 def _bin(r1, r2, hsh):
     """小图放哪一档:
-    SUSP2 新版可疑(全留) / SUSP1 旧版可疑新版不可疑(全留) / NEAR 新版正常但宽比贴边 >= 0.75 或 < 0.65(全留) /
+    SUSP2 新版可疑(全留) / SUSP1 旧版可疑新版不可疑(全留) / GAP 那一摞的负号后面隔得太开(全留) /
+    NEAR 新版正常但宽比贴边 >= 0.75 或 < 0.65(全留) / CARD 有那一摞但不是灰底白卡片(宽比出界的全留, 别的 1/20) /
     STK 按那一摞判的正常页(1/100) / CHG 别的新旧判定不同(1/20) / RAWOUT 不判但宽比出界(1/4) / OKS 正常抽样(1/500)"""
     if r2["v"] == 2:
         return "SUSP2"
     if r1["v"] == 2:
         return "SUSP1"
+    if r2.get("gap_stop"):
+        return "GAP"
     if r2["v"] == 1 and (r2["bar"] >= 0.75 or r2["bar"] < 0.65):
         return "NEAR"
+    if r2.get("card") == 0:
+        return "CARD" if (_raw_flag(r2) or hsh % 20 == 0) else None
     if r2.get("by_stack") and r2["v"] == 1:
         return "STK" if hsh % 100 == 0 else None
     if r1["v"] != r2["v"]:
@@ -521,6 +592,9 @@ def score_one(path):
         out["skip2"] = r2.get("skipped", "")
         out["stack2"] = " ".join(str(x) for x in r2["stack"]) if r2.get("stack") else ""
         out["by_stack2"] = r2.get("by_stack", 0)
+        out["card2"] = r2.get("card", "")
+        out["next_gap2"] = round(r2["next_gap"], 4) if "next_gap" in r2 else ""
+        out["gap_stop2"] = r2.get("gap_stop", 0)
         out["bar_box2"] = " ".join(str(x) for x in r2["bar_box"]) if "bar_box" in r2 else ""
         out["sec"] = round(time.time() - t0, 3)
         if _CROPS:
@@ -528,6 +602,15 @@ def score_one(path):
             b = _bin(r1, r2, zlib.crc32(os.path.basename(path).encode("utf-8")))
             if b:
                 _save_crops(img, path, r1, r2, b)
+                # 原图(只读拷贝)留给本机回归: 新抓的、隔太开的、没卡片但宽比出界的
+                if _ORIG and ((b == "SUSP2" and r1["v"] != 2) or b == "GAP" or (b == "CARD" and _raw_flag(r2))):
+                    import shutil
+                    d = os.path.join(_ORIG, b)
+                    try:
+                        os.makedirs(d, exist_ok=True)
+                        shutil.copyfile(path, os.path.join(d, os.path.basename(path)))
+                    except OSError:
+                        out["copy_err"] = 1      # 拷不了不影响这张的结果
         return out
     except Exception as e:  # noqa: BLE001
         return {"path": path, "err": repr(e)[:200], "sec": round(time.time() - t0, 3)}
@@ -570,15 +653,18 @@ def scan(a):
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     if a.crops:
         os.makedirs(a.crops, exist_ok=True)
+    if a.originals:
+        os.makedirs(a.originals, exist_ok=True)
     t0 = time.time()
     n = err = 0
     trans = {}
     reasons2 = {}
     by_bin = {}          # (v2 位置档, iphone) -> [量到, 宽比出界]
     judged = {}          # (按位置 / 按那一摞, iphone) -> 新版判了的负号宽比
+    gates = {}           # (没卡片 / 隔太开, iphone) -> [页数, 其中宽比出界]
     stopped = False
     block = max(256, a.workers * 64)
-    with Pool(a.workers, initializer=_init_crops, initargs=(a.crops,)) as pool, \
+    with Pool(a.workers, initializer=_init_crops, initargs=(a.crops, a.originals)) as pool, \
             open(a.out, "w", encoding="utf-8-sig", newline="") as fo:
         w = csv.DictWriter(fo, fieldnames=COLS, extrasaction="ignore")
         w.writeheader()
@@ -604,6 +690,13 @@ def scan(a):
                 if r["v2"] in (1, 2):
                     judged.setdefault(("stack " if r["by_stack2"] else "window", r["iphone"]), []).append(
                         float(r["raw_bar2"]))
+                for gk, hit in (("no card ", r["card2"] == 0), ("gap stop", r["gap_stop2"] == 1)):
+                    if hit:
+                        s = gates.setdefault((gk, r["iphone"]), [0, 0])
+                        s[0] += 1
+                        if r["raw_bar2"] != "" and r["raw_mh2"] != "" and float(r["raw_mh2"]) >= MIN_DIGIT_HEIGHT:
+                            b = float(r["raw_bar2"])
+                            s[1] += int(b >= THRESHOLD or b < THRESHOLD_LOW)
             fo.flush()
             el = time.time() - t0
             v2s = sum(c for (x, y), c in trans.items() if y == 2)
@@ -627,6 +720,10 @@ def scan(a):
         sus = int(((v >= THRESHOLD) | (v < THRESHOLD_LOW)).sum())
         print(f"  {kj[0]} {'iphone' if kj[1] else 'other '}  {len(v):7d}  {sus:5d}   {v.min():.4f} / "
               + " / ".join(f"{x:.4f}" for x in q) + f" / {v.max():.4f}")
+    print("stack found but not judged: gate, kind, pages, of them raw ratio out of range (would have been flagged)")
+    for kg in sorted(gates):
+        s = gates[kg]
+        print(f"  {kg[0]} {'iphone' if kg[1] else 'other '}  {s[0]:7d}  {s[1]:5d}")
     print(f"MINUS_SCAN_DONE pages={n} minutes={(time.time() - t0) / 60:.1f}")
 
 
@@ -642,6 +739,7 @@ def main():
     ap.add_argument("--max-minutes", type=float, default=0)
     ap.add_argument("--out", default="")
     ap.add_argument("--crops", default="")
+    ap.add_argument("--originals", default="", help="批量时把新抓的 / 隔太开的 / 没卡片但宽比出界的原图拷一份到这里(要 --crops)")
     a = ap.parse_args()
     if a.scan:
         if not a.out:

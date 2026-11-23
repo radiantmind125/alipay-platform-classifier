@@ -30,6 +30,7 @@ namespace Ssp
         public bool Measured;        // 为 false 时上面几项无意义
         public double AmountY = -1;  // 金额行中心 / 图高(-1 = 没找到金额行)
         public bool ByStack;         // 金额行位置在范围外, 是按 账单详情 那一摞(名字 / 金额 / 交易成功 / 第一行)判的
+        public double NextGap = -1;  // 负号右边下一个字离负号多远 / 数字中位宽(-1 = 没量到)
         public string Reason = "";
     }
 
@@ -56,6 +57,10 @@ namespace Ssp
     ///      (这张 0.285; 本机 11 月安卓真图 900 张有 208 张因为这个不判)。范围不放宽: 0.28~0.30 有微信账单、
     ///      QQ 红包、银行提醒这类别家页面, 系统字体的负号本来就长。改成范围外的页面要是 账单详情 那一摞
     ///      (名字 / 金额 / 交易成功 / 第一行, 和 AmountYCheck 找的同一摞)才判, 并且就量那一摞的金额那一行。
+    ///   服务器 11 月白图 195,078 张第一轮: 按那一摞新抓 33 张, 13 张是改过金额的 账单详情, 20 张是别家页面
+    ///   (银行 app 收支详情 18、网商银行 "- ¥ 99.99" 1、没卡片的 1)。所以按那一摞判的再加两条, 范围里的不变:
+    ///     a. 金额行左边要是 灰底白卡片(页边中性浅灰 245, 卡片里面 255; 收支详情 整页白; 右边有滚动条不看);
+    ///     b. 负号右边下一个字离负号 &lt;= 0.5 个数字宽(真图最多 0.36, "- ¥ 99.99" 0.65 以上)。
     ///   training/minus_check.py 是一样的 Python 版(服务器批量用), 两边逐张逐项一致。
     /// </summary>
     public static class MinusCheck
@@ -86,6 +91,13 @@ namespace Ssp
         const int StDark = 160;       // 金额要深色: min < 160
         const int StNeutral = 40;     // 中性: max - min < 40
         const int StTextDark = 110;   // 名字 / 交易成功 的深灰字: min < 110 且中性
+
+        // v2 按那一摞判的两条: 灰底白卡片、负号后面不隔太开
+        const int CardBgLo = 236, CardBgHi = 250;   // 左页边 [0.4%W, 1.8%W) 的底色: 下中位 min >= 236、max <= 250(支付宝 245)
+        const int CardBgNeutral = 6;                // 页边是中性灰: 两个下中位差 <= 6
+        const int CardWhite = 251;                  // 卡片里面 [5%W, 10%W): 下中位 min >= 251(支付宝 255)
+        const int CardStep = 4;                     // 卡片里面要比页边亮 >= 4
+        const double NextGapMax = 0.5;              // 负号右边下一个字的空隙 <= 0.5 个数字宽
 
         public const int MaxComponents = 20_000;   // 上限保护, 见 AmountRows
 
@@ -221,15 +233,18 @@ namespace Ssp
             // ★ v2: 范围外(或者没找到)的, 页面要是 账单详情 那一摞才判, 只在那一摞金额那条行带里重找金额行。
             //   本机 11 月安卓真图 900 张, 旧版 208 张因为位置不判; 0.28~0.30 那几张别家页面(微信账单、QQ 红包、
             //   银行提醒, 负号宽比 0.85~1.09)对不上那一摞, 还是不判。
+            //   那一摞还要左边是灰底白卡片(银行 app 的 收支详情 也是居中一摞, 但整页白)。
             var rows = AmountRows(gray);
             var box = rows == null ? null : PickRow(rows, gray, color, null);
             double amtY = box == null ? -1 : ((box.Value.Top + box.Value.Bottom) / 2.0) / H;
             bool inWindow = box != null && amtY >= AmountYLow && amtY <= AmountYHigh;
             (int A, int B)? stack = null;
+            bool card = false;
             if (!inWindow)
             {
                 stack = FindStack(src);
-                var box2 = (rows != null && stack != null) ? PickRow(rows, gray, color, stack) : null;
+                card = stack != null && CardOk(src, stack.Value);
+                var box2 = (rows != null && card) ? PickRow(rows, gray, color, stack) : null;
                 if (box2 != null)
                 {
                     box = box2;
@@ -244,6 +259,7 @@ namespace Ssp
                 if (box == null && stack == null) res.Reason = "定位不到金额行";
                 else if (stack == null)
                     res.Reason = $"金额行位置 {amtY:F3} 不在支付宝账单详情页的范围内, 也不是账单详情那种排版, 不判";
+                else if (!card) res.Reason = "那一摞左边不是账单详情的灰底白卡片(像银行 app 的收支详情), 不判";
                 else res.Reason = "账单详情那一摞的金额那一行里找不到金额";
                 return res;
             }
@@ -335,10 +351,25 @@ namespace Ssp
             res.DigitAspect = ar;
             res.DigitCount = digits.Count;
 
+            // v2: 负号右边下一个字(高 >= 0.5 中位高, 不管是不是数字)离负号多远。
+            //     不能用上面剔过 ¥ 的数字: -2,000.00 的 "2" 后面是逗号, 会被当成 ¥ 剔掉
+            var nxt = glyphs.Where(g => g.X > bar.X && 2 * g.H >= medH)
+                            .OrderBy(g => g.X).ThenBy(g => g.Y).ThenBy(g => g.W).Take(1).ToList();
+            int gapPx = nxt.Count > 0 ? nxt[0].X - (bar.X + bar.W) : 0;
+            if (nxt.Count > 0) res.NextGap = gapPx / mw;
+
             if (mh < MinDigitHeight)
             {
                 res.Verdict = MinusVerdict.CannotDetermine;
                 res.Reason = $"数字高 {mh:F0} < {MinDigitHeight}, 判不准所以不判";
+                return res;
+            }
+
+            // v2: 按那一摞判的, 负号后面隔得太开(网商银行 "- ¥ 99.99" 一类)不判
+            if (res.ByStack && !(nxt.Count > 0 && gapPx <= NextGapMax * mw))
+            {
+                res.Verdict = MinusVerdict.CannotDetermine;
+                res.Reason = "负号和后面的字隔得太开(像 - ¥ 99.99 这种别家页面), 不判";
                 return res;
             }
 
@@ -590,6 +621,60 @@ namespace Ssp
                 return (t.A, t.B);
             }
             return null;
+        }
+
+        /// <summary>
+        /// v2: 那一摞的金额行带 [A, B) 左边是不是 灰底白卡片: 左页边 [0.4%W, 1.8%W) 中性浅灰(支付宝 245),
+        /// 卡片里面 [5%W, 10%W) 白(255)。都用 min(B,G,R) / max(B,G,R) 的下中位数。
+        /// 只看左边: 安卓截图右边常有滚动条(本机 6 张右页边被滚动条盖住, 183~229)。
+        /// 银行 app 的 收支详情 整页白, 没有卡片 -> false。src: 8 位 1 / 3 / 4 通道; 灰度时 min = max = 灰度。只读。
+        /// </summary>
+        static bool CardOk(Mat src, (int A, int B) band)
+        {
+            int W = src.Width, cn = src.Channels();
+            int a = band.A, b = band.B;
+            if (b <= a) return false;
+            int m0 = W * 4 / 1000, m1 = W * 18 / 1000;
+            int i0 = W * 5 / 100, i1 = W * 10 / 100;
+            if (m1 <= m0 || i1 <= i0) return false;
+            // 两条竖条: 左页边记 min 和 max 的直方图, 卡片里面记 min 的直方图
+            var bgMin = new long[256];
+            var bgMax = new long[256];
+            var inMin = new long[256];
+            var line = new byte[i1 * cn];          // 每行只读到 0.10W
+            for (int y = a; y < b; y++)
+            {
+                System.Runtime.InteropServices.Marshal.Copy(src.Ptr(y), line, 0, line.Length);
+                for (int x = m0; x < i1; x++)
+                {
+                    bool inBg = x < m1, inIn = x >= i0;
+                    if (!inBg && !inIn) continue;
+                    int lo, hi;
+                    if (cn == 1) { lo = hi = line[x]; }
+                    else
+                    {
+                        int p = x * cn;
+                        byte bb = line[p], gg = line[p + 1], rr = line[p + 2];
+                        lo = Math.Min(bb, Math.Min(gg, rr));
+                        hi = Math.Max(bb, Math.Max(gg, rr));
+                    }
+                    if (inBg) { bgMin[lo]++; bgMax[hi]++; }
+                    if (inIn) inMin[lo]++;
+                }
+            }
+            int bgLo = LowMed(bgMin), bgHi = LowMed(bgMax), inner = LowMed(inMin);
+            if (!(CardBgLo <= bgLo && bgHi <= CardBgHi && bgHi - bgLo <= CardBgNeutral)) return false;
+            return inner >= CardWhite && inner - bgHi >= CardStep;
+        }
+
+        /// <summary>直方图的下中位数(第 (n+1)/2 小的值), 和 Python 的 _lowmed 一样</summary>
+        static int LowMed(long[] h)
+        {
+            long n = 0;
+            for (int v = 0; v < 256; v++) n += h[v];
+            long need = (n + 1) / 2, c = 0;
+            for (int v = 0; v < 256; v++) { c += h[v]; if (c >= need) return v; }
+            return 255;
         }
 
         // 8 连通标记; 非零算前景, 与手写版的 fg 口径一致
