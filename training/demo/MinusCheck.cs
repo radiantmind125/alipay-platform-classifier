@@ -28,6 +28,8 @@ namespace Ssp
         /// </summary>
         public bool BlueGateRan;
         public bool Measured;        // 为 false 时上面几项无意义
+        public double AmountY = -1;  // 金额行中心 / 图高(-1 = 没找到金额行)
+        public bool ByStack;         // 金额行位置在范围外, 是按 账单详情 那一摞(名字 / 金额 / 交易成功 / 第一行)判的
         public string Reason = "";
     }
 
@@ -45,6 +47,16 @@ namespace Ssp
     /// ★ 和 <see cref="DotCheck"/> 同时调用会把定位金额行那套活做两遍(耗时约翻倍)。
     ///   调用方自己转一次灰度再喂两个类可以省掉一部分, 但那样蓝底页那道闸就跑不了,
     ///   见 <see cref="MinusResult.BlueGateRan"/>。
+    ///
+    /// v2(2026-11-23): 量法和门槛没动, 只改"金额在哪一行、这页判不判"。
+    ///   11-23 的假图(1179x2556 转到银行卡, -800.00, 负号是长横, 宽比 1.000)旧版返回 0, 两个原因:
+    ///   1. 红色银行图标比数字还高, 被当成金额行。现在一行里深色像素过半是彩色的(max - min >= 60)就跳过,
+    ///      金额是灰黑色的。灰度图入参没有颜色, 跳不了。
+    ///   2. 金额行位置范围 [0.235, 0.280] 是 9 月拿当时的图定的, 现在的 账单详情 版式金额常在范围外
+    ///      (这张 0.285; 本机 11 月安卓真图 900 张有 208 张因为这个不判)。范围不放宽: 0.28~0.30 有微信账单、
+    ///      QQ 红包、银行提醒这类别家页面, 系统字体的负号本来就长。改成范围外的页面要是 账单详情 那一摞
+    ///      (名字 / 金额 / 交易成功 / 第一行, 和 AmountYCheck 找的同一摞)才判, 并且就量那一摞的金额那一行。
+    ///   training/minus_check.py 是一样的 Python 版(服务器批量用), 两边逐张逐项一致。
     /// </summary>
     public static class MinusCheck
     {
@@ -66,7 +78,16 @@ namespace Ssp
 
         const int GrayDark = 140;                  // 定位金额行时的深色阈值
 
-        public const int MaxComponents = 20_000;   // 上限保护, 见 LocateAmount
+        /// <summary>v2: max(B,G,R) - min(B,G,R) >= 60 算彩色。金额 #333 和它的抗锯齿边不到 20, 红 / 蓝 / 绿银行图标 150 以上。</summary>
+        public const int ColorSpread = 60;
+
+        // v2 账单详情 那一摞, 和 AmountYCheck 一样的数
+        const int StInk = 200;        // min(B, G, R) < 200 算墨
+        const int StDark = 160;       // 金额要深色: min < 160
+        const int StNeutral = 40;     // 中性: max - min < 40
+        const int StTextDark = 110;   // 名字 / 交易成功 的深灰字: min < 110 且中性
+
+        public const int MaxComponents = 20_000;   // 上限保护, 见 AmountRows
 
         struct Comp
         {
@@ -178,19 +199,17 @@ namespace Ssp
                     res.Reason = "商家账单页(左上角是关闭图标), 金额字体和详情页不一样, 不判";
                     return res;
                 }
-                return Check(gray, res);
+                return Check(gray, cn >= 3 ? src : null, src, res);
             }
             finally { owned?.Dispose(); owned8?.Dispose(); }
         }
 
-        static MinusResult Check(Mat gray, MinusResult res)
+        /// <param name="color">8 位 BGR(A), 用来跳过彩色行; 灰度入参时为 null(跳不了)</param>
+        /// <param name="src">8 位 1 / 3 / 4 通道原图, 找 账单详情 那一摞用</param>
+        static MinusResult Check(Mat gray, Mat? color, Mat src, MinusResult res)
         {
             int W = gray.Width, H = gray.Height;
 
-            var box = LocateAmount(gray);
-            if (box == null) { res.Reason = "定位不到金额行"; return res; }
-            int bx0 = box.Value.Left, by0 = box.Value.Top;
-            int bx1 = box.Value.Right, by1 = box.Value.Bottom;
             // ★ 页型闸: 只判**支付宝账单详情页**。
             //   经理 2026-09-09: "微信的不算" "银行APP的我们也先不管" "只管支付宝的"。
             //   支付宝在金额上方有个头像把金额往下顶, 银行 App 和微信没有, 金额更靠上,
@@ -199,12 +218,37 @@ namespace Ssp
             //       <0.20  2.85%   0.20~0.22 2.36%   0.22~0.235 0.30%
             //       0.235~0.245 0.08%   0.245~0.28 0.06%   >0.28 9.64%
             //   别家页面的报出率是支付宝页的 14 倍。取 [0.235,0.280] 覆盖 93.7%。
-            double amtY = ((by0 + by1) / 2.0) / H;
-            if (amtY < AmountYLow || amtY > AmountYHigh)
+            // ★ v2: 范围外(或者没找到)的, 页面要是 账单详情 那一摞才判, 只在那一摞金额那条行带里重找金额行。
+            //   本机 11 月安卓真图 900 张, 旧版 208 张因为位置不判; 0.28~0.30 那几张别家页面(微信账单、QQ 红包、
+            //   银行提醒, 负号宽比 0.85~1.09)对不上那一摞, 还是不判。
+            var rows = AmountRows(gray);
+            var box = rows == null ? null : PickRow(rows, gray, color, null);
+            double amtY = box == null ? -1 : ((box.Value.Top + box.Value.Bottom) / 2.0) / H;
+            bool inWindow = box != null && amtY >= AmountYLow && amtY <= AmountYHigh;
+            (int A, int B)? stack = null;
+            if (!inWindow)
             {
-                res.Reason = $"金额行位置 {amtY:F3} 不在支付宝账单详情页的范围内, 不判";
+                stack = FindStack(src);
+                var box2 = (rows != null && stack != null) ? PickRow(rows, gray, color, stack) : null;
+                if (box2 != null)
+                {
+                    box = box2;
+                    amtY = ((box.Value.Top + box.Value.Bottom) / 2.0) / H;
+                    inWindow = true;
+                    res.ByStack = true;
+                }
+            }
+            if (box != null) res.AmountY = amtY;
+            if (!inWindow)
+            {
+                if (box == null && stack == null) res.Reason = "定位不到金额行";
+                else if (stack == null)
+                    res.Reason = $"金额行位置 {amtY:F3} 不在支付宝账单详情页的范围内, 也不是账单详情那种排版, 不判";
+                else res.Reason = "账单详情那一摞的金额那一行里找不到金额";
                 return res;
             }
+            int bx0 = box!.Value.Left, by0 = box.Value.Top;
+            int bx1 = box.Value.Right, by1 = box.Value.Bottom;
 
 
             // 行内重新取块, 不设高度下限: 定位阶段的高度过滤会把负号滤掉。
@@ -321,8 +365,8 @@ namespace Ssp
             return m.Val0 > m.Val2 + 25 && m.Val0 > m.Val1 + 15;
         }
 
-        // 在图像 8%~55% 高度范围内, 取同一行中字最高的那一行
-        static Rect? LocateAmount(Mat gray)
+        // 在图像 8%~55% 高度范围内, 深色块按竖直重叠聚成行; 返回 null = 找不到 / 块太多
+        static List<List<Comp>>? AmountRows(Mat gray)
         {
             int W = gray.Width, H = gray.Height;
             int y0b = (int)(H * 0.08), y1b = (int)(H * 0.55);
@@ -370,20 +414,182 @@ namespace Ssp
                     bounds.Add((c.Y, c.Y + c.H));
                 }
             }
+            return rows;
+        }
 
+        /// <summary>
+        /// 取中位高最高的一行当金额行。
+        /// color 不为 null 时跳过彩色行(v2: 银行图标); band 不为 null 时只看上下中点落在 [band.A, band.B) 里的行
+        /// (v2: 账单详情 那一摞的金额行带)。
+        /// </summary>
+        static Rect? PickRow(List<List<Comp>> rows, Mat gray, Mat? color, (int A, int B)? band)
+        {
+            int W = gray.Width;
             List<Comp>? best = null; double bestMed = -1;
             foreach (var r in rows)
             {
                 if (r.Count < 2) continue;
                 int x0 = r.Min(k => k.X), x1 = r.Max(k => k.X + k.W);
                 if (x1 - x0 < 0.1 * W) continue;             // 太窄的一行不是金额
+                int y0 = r.Min(k => k.Y), y1 = r.Max(k => k.Y + k.H);
+                if (band != null && !(2 * band.Value.A <= y0 + y1 && y0 + y1 < 2 * band.Value.B)) continue;
                 var hh = r.Select(k => k.H).OrderBy(v => v).ToList();
                 double med = hh[r.Count / 2];
-                if (med > bestMed) { bestMed = med; best = r; }
+                if (med > bestMed)
+                {
+                    if (color != null && RowColored(color, gray, new Rect(x0, y0, x1 - x0, y1 - y0))) continue;
+                    bestMed = med; best = r;
+                }
             }
             if (best == null) return null;
             return Rect.FromLTRB(best.Min(k => k.X), best.Min(k => k.Y),
                                  best.Max(k => k.X + k.W), best.Max(k => k.Y + k.H));
+        }
+
+        /// <summary>v2: 这块里深色(灰度 &lt;= 139)像素中彩色(max - min &gt;= ColorSpread)的过半 -> true。只读 ROI 视图。</summary>
+        static bool RowColored(Mat color, Mat gray, Rect rc)
+        {
+            using var g = new Mat(gray, rc);
+            using var c = new Mat(color, rc);
+            using var dark = new Mat();
+            Cv2.Threshold(g, dark, GrayDark - 1, 255, ThresholdTypes.BinaryInv);
+            int nDark = Cv2.CountNonZero(dark);
+            var ch = Cv2.Split(c);
+            try
+            {
+                using var mx = new Mat();
+                using var mn = new Mat();
+                Cv2.Max(ch[0], ch[1], mx); Cv2.Max(mx, ch[2], mx);
+                Cv2.Min(ch[0], ch[1], mn); Cv2.Min(mn, ch[2], mn);
+                using var sp = new Mat();
+                Cv2.Subtract(mx, mn, sp);
+                using var col = new Mat();
+                Cv2.Threshold(sp, col, ColorSpread - 1, 255, ThresholdTypes.Binary);   // sp >= ColorSpread
+                Cv2.BitwiseAnd(col, dark, col);
+                long nCol = Cv2.CountNonZero(col);
+                return nCol * 2 > nDark;
+            }
+            finally { foreach (var m in ch) m.Dispose(); }
+        }
+
+        /// <summary>一维 bool -> [起, 止) 连续为真的段</summary>
+        static List<(int A, int B)> Runs(bool[] on)
+        {
+            var o = new List<(int, int)>();
+            int x = 0, n = on.Length;
+            while (x < n)
+            {
+                if (on[x])
+                {
+                    int x0 = x;
+                    while (x < n && on[x]) x++;
+                    o.Add((x0, x));
+                }
+                else x++;
+            }
+            return o;
+        }
+
+        /// <summary>
+        /// v2: 账单详情 那一摞 名字 / 金额 / 交易成功 / 第一行, 返回金额那条行带 [A, B) 或 null。
+        /// 和 AmountYCheck 第 1~3 步一样(整屏竖截图; 墨 = min(B,G,R) &lt; 200; 行带; 金额居中、高 0.040W~0.095W、
+        /// 深色中性; 名字、交易成功居中, 交易成功宽 &lt;= 0.5W, 下一行从 0.12W 以内起; 金额高 >= 1.3 倍交易成功),
+        /// 再加 名字、交易成功 要是深灰字(min &lt; 110 且中性的像素 >= 行高平方 / 16)。不看名字高矮。
+        /// src: 8 位 1 / 3 / 4 通道; 灰度时 min = max = 灰度。
+        /// </summary>
+        static (int A, int B)? FindStack(Mat src)
+        {
+            int W = src.Width, H = src.Height;
+            if (W < 300 || H * 10 < 16 * W) return null;
+            int yz = H * 60 / 100;
+            int xa = W * 4 / 100, xz = W * 96 / 100;
+            int cn = src.Channels();
+            var mn = new byte[(long)W * yz];
+            var mx = new byte[(long)W * yz];
+            var line = new byte[W * cn];
+            for (int y = 0; y < yz; y++)
+            {
+                System.Runtime.InteropServices.Marshal.Copy(src.Ptr(y), line, 0, line.Length);
+                long o = (long)y * W;
+                for (int x = 0; x < W; x++)
+                {
+                    if (cn == 1) { mn[o + x] = line[x]; mx[o + x] = line[x]; continue; }
+                    int p = x * cn;
+                    byte b = line[p], g = line[p + 1], r = line[p + 2];
+                    mn[o + x] = Math.Min(b, Math.Min(g, r));
+                    mx[o + x] = Math.Max(b, Math.Max(g, r));
+                }
+            }
+            bool InkAt(int y, int x) => mn[(long)y * W + x] < StInk;
+
+            var rowOn = new bool[yz];
+            for (int y = 0; y < yz; y++)
+            {
+                int cnt = 0;
+                for (int x = xa; x < xz; x++) if (InkAt(y, x)) cnt++;
+                rowOn[y] = cnt >= 2;
+            }
+            int gapMax = Math.Max(2, W / 250);
+            var bands = new List<(int A, int B)>();
+            foreach (var (a, b) in Runs(rowOn))
+            {
+                if (bands.Count > 0 && a - bands[bands.Count - 1].B <= gapMax)
+                    bands[bands.Count - 1] = (bands[bands.Count - 1].A, b);
+                else bands.Add((a, b));
+            }
+            var B = new List<(int A, int B, int X0, int X1)>();
+            foreach (var (a, b) in bands)
+            {
+                int c0 = -1, c1 = -1;
+                for (int x = xa; x < xz; x++)
+                {
+                    bool any = false;
+                    for (int y = a; y < b; y++) if (InkAt(y, x)) { any = true; break; }
+                    if (any) { if (c0 < 0) c0 = x; c1 = x; }
+                }
+                B.Add((a, b, c0, c1 + 1));
+            }
+
+            bool Centered((int A, int B, int X0, int X1) t) =>
+                t.X0 * 100 > 12 * W && Math.Abs(t.X0 + t.X1 - W) * 100 <= 6 * W;
+            int DarkText((int A, int B, int X0, int X1) t)
+            {
+                int c = 0;
+                for (int y = t.A; y < t.B; y++)
+                    for (int x = t.X0; x < t.X1; x++)
+                    {
+                        long k = (long)y * W + x;
+                        if (mn[k] < StTextDark && mx[k] - mn[k] < StNeutral) c++;
+                    }
+                return c;
+            }
+
+            for (int i = 0; i < B.Count; i++)
+            {
+                var t = B[i];
+                int h = t.B - t.A;
+                if (!Centered(t) || !(40 * W <= h * 1000 && h * 1000 <= 95 * W) || (t.X1 - t.X0) * 2 < 3 * h) continue;
+                int dark = 0, neu = 0;
+                for (int y = t.A; y < t.B; y++)
+                    for (int x = t.X0; x < t.X1; x++)
+                    {
+                        long k = (long)y * W + x;
+                        if (mn[k] < StDark)
+                        {
+                            dark++;
+                            if (mx[k] - mn[k] < StNeutral) neu++;
+                        }
+                    }
+                if (dark == 0 || neu * 5 < dark * 4) continue;
+                if (i < 1 || i + 2 >= B.Count) continue;
+                var nm = B[i - 1]; var st = B[i + 1]; var row = B[i + 2];
+                if (!(Centered(nm) && Centered(st)) || (st.X1 - st.X0) * 2 > W || row.X0 * 100 > 12 * W) continue;
+                int sh = st.B - st.A, nh = nm.B - nm.A;
+                if (h * 10 < 13 * sh) continue;
+                if (DarkText(nm) * 16 < nh * nh || DarkText(st) * 16 < sh * sh) continue;
+                return (t.A, t.B);
+            }
+            return null;
         }
 
         // 8 连通标记; 非零算前景, 与手写版的 fg 口径一致
