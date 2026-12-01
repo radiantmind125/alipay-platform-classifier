@@ -32,6 +32,15 @@ r"""收款方空白检查 —— PayeeSpaceCheck.cs 的 Python 参考实现 + �
    为什么: 苹果原图的排版是死的, 真图页头收款方是半角括号 名字(**某), 右括号紧贴右边距;
    假图模板用全角括号 名字（**某）, 全角右括号自己右边带一大块空, 模板右边距也宽一点, 所以整行离右边远一截。
    这一条不管名字后面放什么(点、句号、一竖、空格)都一样。
+9. 转卡的 到账成功 页(2026-12-01 加, 经理: 这个蓝图还是不对; 11-27 正常的转卡图转了终审 收款人姓名出现空格):
+   金额下面那一行是 银行名 (尾号) 名字 ...... ¥ 金额, 第 4 步认不成 收款方 那一行, 以前直接判不了(0)。
+   左边一串从 0.12W 以内起、右边金额到 0.85W 以后, 找 (数字): 左右括号窄(<= 0.35 行高)、高(>= 0.85 行高),
+   中间 1~8 段都是矮的数字(<= 0.82 行高, 下沿比括号下沿高 0.08 行高以上), 这一串宽 1.6~3.4 行高;
+   量 左括号前的空(银行名最后一个字或 ... 到左括号)和 右括号后的空(右括号到名字第一个字), 除以行高,
+   大的那个 >= 0.65 判可疑, 不然正常。空白里有浮窗一类的东西判不了。拼音页(楷体, 括号矮)找不到 -> 和以前一样 0。
+   真图(苹果 1320 / 1290 / 1179, 安卓 692x1280 小图): 左 0.20~0.35, 右 0.29~0.37, JPEG 95~40、缩 0.75 / 0.5 以后 <= 0.40;
+   合成: 左括号前 / 右括号后加宽到 0.65 以上的全判可疑(JPEG、缩放以后也是)。
+   本机 4,971 张(蓝图 + 以前经理发的图)和上一版比: 只有 6 张转卡页 0 -> 1, 别的结果和理由逐字一样。
 
 实测(2026-11-17)
     经理的 3 张假图 0.81~0.83; 经理截的图(780x1280 压过)0.82; JPEG 90~40、缩 0.75 / 0.5、TG 1280、BGRA 0.81~0.90
@@ -73,7 +82,9 @@ r"""收款方空白检查 —— PayeeSpaceCheck.cs 的 Python 参考实现 + �
     python -I training/payee_space_check.py 图 [图 ...]
     python -u training/payee_space_check.py --scan E:/BlueImages --since 20261101 --workers 16 --max-minutes 60 ^
         --out E:/_move_logs/space_1121/blue.csv --crops E:/_move_logs/space_1121/crops
-    小图存哪些: 可疑全部 / 第 8 步右边不干净全部 / 行尾 >= 2.10 全部 / 苹果尺寸第 6 步判不了的全部 / 苹果尺寸其余抽 1/200。
+    小图存哪些: 可疑全部 / 第 8 步右边不干净全部 / 行尾 >= 2.10 全部 / 苹果尺寸第 6 步判不了的全部 / 苹果尺寸其余抽 1/200;
+    第 9 步: 转卡可疑全部 / 转卡比例 >= 0.40 全部 / 转卡其余抽 1/100 / 像转卡行但没量到的抽 1/10。
+    --originals 目录: 可疑和转卡比例 >= 0.40 的整页原图(最多约 300 张)。
 和 training/demo/PayeeSpaceCheck.cs 逐步对应, 改一边要同步改另一边。
 """
 from __future__ import annotations
@@ -196,7 +207,7 @@ def measure_line(img, y0, y1, r):
     r["label_x0"], r["label_w"] = lab[0][0], round(lw / h, 3)
     if lab[0][0] > 0.25 * W or not (2.0 * h <= lw <= 4.0 * h) or val[-1][1] < 0.75 * W:
         r["reason"] = "这一行不像 收款方 ... 名字"
-        return r
+        return card_line(img, y0, y1, h, seg, k, r)
     # 5. 每一段的宽、上沿、下沿
     feats = []
     for a, b in val:
@@ -276,6 +287,82 @@ def measure_line(img, y0, y1, r):
     return _end_rule(r)
 
 
+def card_line(img, y0, y1, h, seg, k, r):
+    """第 9 步(2026-12-01 加, 经理: 这个蓝图还是不对): 转卡的 到账成功 页, 金额下面那一行是
+    银行名 (尾号) 名字 ...... ¥ 金额(左边一串贴左边、右边金额贴右边)。以前第 4 步就判不了 -> 0, 正常的转卡图也转了终审。
+    找 (数字): 左括号、右括号 = 窄(宽 <= 0.35 行高)、高(>= 0.85 行高); 中间 1~8 段都是数字: 矮(<= 0.82 行高)、
+    上沿不高过左括号、下沿比左括号下沿高 0.08 行高以上(括号往下伸, 数字不伸), 中间这一串宽 1.6~3.4 行高(4 位尾号约 2.4)。
+    量两个空: 左括号前 g1 = 左括号左沿 - 前一段右沿(银行名最后一个字, 或者长银行名后面的 ...);
+              右括号后 g2 = 后一段左沿 - 右括号右沿(名字第一个字; 后面没字就不量)。
+    两个空里和底色差 > 40 的像素 >= 行高平方 / 40 的(盖着浮窗、悬浮球)判不了。底色 = 左右两边中间那一大段空白的下中位数。
+    max(g1, g2) * 100 >= GAP_MIN_PCT * 行高 判可疑, 不然正常。
+    不是这种行(找不到 (数字))的照旧返回第 4 步的理由, 结果和以前一模一样。
+    写进 r: card(-1 不是左右贴边的一行 / 0 是这种行但没找到 (数字) 或空白里有东西 / 1 量到), card_g1 / card_g2(-1 没量),
+    gap / ratio = 大的那个。"""
+    H, W = img.shape[:2]
+    r["card"] = -1
+    left, right = seg[:k + 1], seg[k + 1:]
+    if left[0][0] * 100 > 12 * W or right[-1][1] * 100 < 85 * W or len(left) < 4:
+        return r
+    r["card"] = 0
+    R = img[y0:y1, :, 2].astype(np.int32)
+    band = R >= INK_R
+    f = []
+    for a, b in left:
+        rows = np.nonzero(band[:, a:b].any(axis=1))[0]
+        f.append((a, b, b - a, int(rows[0]), int(rows[-1]) + 1))
+
+    def tall_narrow(s):
+        return s[2] * 100 <= 35 * h and (s[4] - s[3]) * 100 >= 85 * h
+
+    found = None
+    for i in range(1, len(f)):
+        if not tall_narrow(f[i]):
+            continue
+        for j in range(i + 2, min(len(f), i + 10)):
+            if not tall_narrow(f[j]):
+                continue
+            mid = f[i + 1:j]
+            if all((s[4] - s[3]) * 100 <= 82 * h and s[3] >= f[i][3] and s[4] * 100 <= f[i][4] * 100 - 8 * h for s in mid):
+                wd = mid[-1][1] - mid[0][0]
+                if 16 * h <= wd * 10 <= 34 * h:
+                    found = (i, j)
+            break                   # 第一个右括号样子的段就是右括号, 不往后找
+        if found:
+            break
+    if not found:
+        return r
+    i, j = found
+    g1 = f[i][0] - f[i - 1][1]
+    g2 = f[j + 1][0] - f[j][1] if j + 1 < len(f) else -1
+    ga, gb = seg[k][1], seg[k + 1][0]
+    bg = [_lowmed(img[y0:y1, ga:gb, c]) for c in range(3)]
+    m = max(2, h // 10)
+    for xa, xb in ((f[i - 1][1] + m, f[i][0] - m), (f[j][1] + m, (f[j + 1][0] - m) if g2 >= 0 else 0)):
+        if xb > xa:
+            reg = img[y0:y1, xa:xb].astype(np.int32)
+            dist = np.abs(reg[..., 0] - bg[0]) + np.abs(reg[..., 1] - bg[1]) + np.abs(reg[..., 2] - bg[2])
+            if int((dist > NONBG_DIST).sum()) * 40 >= h * h:
+                r["reason"] = "转卡那一行 括号旁边的空白里有东西(浮窗一类), 量不准"
+                return r
+    r["card"] = 1
+    r["card_g1"], r["card_g2"] = g1, g2
+    gap = max(g1, g2)
+    r["gap"] = gap
+    r["ratio"] = round(gap / h, 4)
+    r["br_x0"], r["prev_x1"] = f[i][0], f[i - 1][1]
+    r["v"] = 2 if gap * 100 >= GAP_MIN_PCT * h else 1
+
+    def pct(g):
+        q = (g * 200 + h) // (2 * h)
+        return f"{q // 100}.{q % 100:02d}"
+
+    txt = f"左括号前空 {g1} 像素 = {pct(g1)} 个字高" + (f", 右括号后空 {g2} 像素 = {pct(g2)} 个字高" if g2 >= 0 else "")
+    r["reason"] = (f"可疑: 转卡那一行 {txt}, 大的 >= 0.{GAP_MIN_PCT:02d}(真图 0.2~0.4)" if r["v"] == 2
+                   else f"正常: 转卡那一行 {txt}")
+    return r
+
+
 def _line_end(img, y0, y1, h, xe, ga, gb, r):
     """第 8 步的量法: 行最右的墨(右括号的右沿)xe 离图右边 end = W - xe 像素。
     只在苹果原图截图尺寸 + 常规字号(行高 / 倍数 12.5~17.5: 3 倍屏 38~52 像素, 2 倍屏 25~35)时用;
@@ -328,7 +415,7 @@ def read_bgr(path):
 # ---------------------------------------------------------------- 批量
 
 COLS = ["path", "err", "W", "H", "v", "reason", "yb", "y0", "y1", "h", "label_x0", "label_w", "prev_x1", "br_x0", "gap",
-        "ratio", "iphone", "end", "end_h", "end_rule", "end_hit", "gap_v", "sec"]
+        "ratio", "iphone", "end", "end_h", "end_rule", "end_hit", "gap_v", "card", "card_g1", "card_g2", "sec"]
 
 
 def _init_worker():
@@ -337,12 +424,15 @@ def _init_worker():
 
 
 _CROPS = ""
+_ORIG = ""
+ORIG_MAX = 300
 
 
-def _init_crops(crops):
-    global _CROPS
+def _init_crops(crops, orig=""):
+    global _CROPS, _ORIG
     _init_worker()
     _CROPS = crops
+    _ORIG = orig
 
 
 def score_one(path):
@@ -365,7 +455,18 @@ def score_one(path):
             c = img[max(0, r["y0"] - h):min(img.shape[0], r["y1"] + h), max(0, r["label_x0"] - 10):]
             hsh = zlib.crc32(os.path.basename(path).encode("utf-8"))
             b = None
-            if r["v"] == 2:
+            card = r.get("card", -1)
+            if card == 1:
+                # 第 9 步 转卡那一行(2026-12-01): 可疑全存, 比例 >= 0.40 全存, 其余抽 1/100
+                if r["v"] == 2:
+                    b = "CARD_SUSP"
+                elif r["gap"] * 100 >= 40 * h:
+                    b = "CARD_HI"
+                elif hsh % 100 == 0:
+                    b = "CARD_SAMPLE"
+            elif card == 0:
+                b = "CARD_NOTFOUND" if hsh % 10 == 0 or "浮窗" in r["reason"] else None
+            elif r["v"] == 2:
                 b = "SUSP"
             elif r.get("end_rule") == 0:
                 b = "ENDDIRTY"
@@ -375,10 +476,19 @@ def score_one(path):
                 b = "IPCANNOT"
             elif r.get("end_rule") == 1 and hsh % 200 == 0:
                 b = "IPSAMPLE"
+            if b in ("SUSP", "CARD_SUSP", "CARD_HI") and _ORIG:
+                # 整页原图(给人复核): 可疑和转卡比例 >= 0.40 的, 最多 ORIG_MAX 张(各进程各数, 大概数)
+                import shutil
+                try:
+                    if len(os.listdir(_ORIG)) < ORIG_MAX:
+                        shutil.copy2(path, os.path.join(_ORIG, b + "_" + os.path.basename(path)))
+                except OSError:
+                    pass
             if b:
                 d = os.path.join(_CROPS, b)
                 os.makedirs(d, exist_ok=True)
-                cv2.imencode(".png", c)[1].tofile(os.path.join(d, f"{r.get('end_h', 0):.3f}_" +
+                pre = r["ratio"] if card == 1 else (0 if card == 0 else r.get("end_h", 0))
+                cv2.imencode(".png", c)[1].tofile(os.path.join(d, f"{pre:.3f}_" +
                                                               os.path.splitext(os.path.basename(path))[0] + ".png"))
         return out
     except Exception as e:  # noqa: BLE001
@@ -413,6 +523,8 @@ def scan(a):
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     if a.crops:
         os.makedirs(a.crops, exist_ok=True)
+    if a.originals:
+        os.makedirs(a.originals, exist_ok=True)
     t0 = time.time()
     n = err = 0
     vs = {0: 0, 1: 0, 2: 0}
@@ -421,9 +533,11 @@ def scan(a):
     trans = {}              # 第 6、7 步的结果 -> 最后结果(第 8 步改了哪些)
     endrule = {}            # 苹果尺寸、量到行尾的页: 第 8 步 -1 不适用 / 0 右边不干净 / 1 用了
     ends = {}               # 用了第 8 步的: (W, H) -> [end_h ...]
+    cards = {}              # 第 9 步量到的转卡行: iphone / other -> [(g1/h, g2/h 或 -1, 大的)]
+    cardk = {}              # 第 9 步: -1 不是左右贴边的行 / 0 是这种行没量到 / 1 量到
     stopped = False
     block = max(256, a.workers * 64)
-    with Pool(a.workers, initializer=_init_crops, initargs=(a.crops,)) as pool, \
+    with Pool(a.workers, initializer=_init_crops, initargs=(a.crops, a.originals)) as pool, \
             open(a.out, "w", encoding="utf-8-sig", newline="") as fo:
         w = csv.DictWriter(fo, fieldnames=COLS, extrasaction="ignore")
         w.writeheader()
@@ -439,8 +553,14 @@ def scan(a):
                     continue
                 vs[r["v"]] += 1
                 key = r["reason"].split(":")[0] if r["v"] else r["reason"]
+                if r["card"] == 1:
+                    key = "card " + key
+                    cards.setdefault(("iphone" if (r["W"], r["H"]) in IPHONE_SIZES else "other"), []).append(
+                        (r["card_g1"] / r["h"], r["card_g2"] / r["h"] if r["card_g2"] >= 0 else -1.0, float(r["ratio"])))
                 reasons[key] = reasons.get(key, 0) + 1
-                if r["ratio"] != "":
+                if r["card"] != "":
+                    cardk[r["card"]] = cardk.get(r["card"], 0) + 1
+                if r["ratio"] != "" and r["card"] != 1:
                     ratios.append(float(r["ratio"]))
                 if r["gap_v"] != "":
                     t = (r["gap_v"], r["v"])
@@ -476,6 +596,17 @@ def scan(a):
         print(f"  {wh[0]}x{wh[1]}: {len(e)}  end_h min/p1/p50/p99/max " + " ".join(f"{x:.3f}" for x in q))
     for t in (2.0, 2.1, 2.2, 2.3, 2.4):
         print(f"  end_h >= {t:.1f}: {sum(x >= t for x in alle)}")
+    print("step 9 card line (pages where step 4 failed): -1 not a card-like row / 0 card-like, not measured / 1 measured:",
+          "  ".join(f"{k}: {c}" for k, c in sorted(cardk.items())))
+    for kind, lst in sorted(cards.items()):
+        a = np.array(lst)
+        for col, nm in ((0, "g1/h"), (1, "g2/h"), (2, "max ")):
+            v = a[:, col][a[:, col] >= 0]
+            if len(v):
+                q = np.percentile(v, [0, 1, 50, 99, 99.9, 100])
+                print(f"  card {kind:6s} {nm} n {len(v):6d} min/p1/p50/p99/p99.9/max " + " ".join(f"{x:.3f}" for x in q))
+        for t in (0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.80):
+            print(f"    {kind} max >= {t:.2f}: {int((a[:, 2] >= t).sum())}")
     print(f"SPACE_SCAN_DONE pages={n} minutes={(time.time() - t0) / 60:.1f}")
 
 
@@ -491,6 +622,7 @@ def main():
     ap.add_argument("--max-minutes", type=float, default=0)
     ap.add_argument("--out", default="")
     ap.add_argument("--crops", default="")
+    ap.add_argument("--originals", default="")
     a = ap.parse_args()
     if a.scan:
         if not a.out:
