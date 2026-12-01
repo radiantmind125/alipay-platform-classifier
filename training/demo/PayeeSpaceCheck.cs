@@ -27,6 +27,9 @@ namespace Ssp
         public bool IsIPhoneSize;    // 苹果手机原图截图尺寸(第 8 步只在这些尺寸上用)
         public int EndRule = -1;     // 第 8 步: -1 不适用(没走到第 5 步 / 不是苹果原图尺寸 / 字号不常规), 0 右括号右边不干净不用, 1 用了
         public bool EndHit;          // 第 8 步判中: EndGap * 100 >= EndMaxPercent * 行高
+        // 第 9 步(转卡的 到账成功 页, 2026-12-01 加): 银行名 (尾号) 名字 那一行
+        public int CardLine = -2;    // -2 没走到第 4 步 / -1 不是左右贴边的一行 / 0 是这种行但没找到 (数字) 或空白里有东西 / 1 量到了
+        public int CardGapLeft = -1, CardGapRight = -1;   // 左括号前的空 / 右括号后的空(像素, -1 没量); Gap = 大的那个
         public string Reason = "";
     }
 
@@ -85,6 +88,15 @@ namespace Ssp
     ///     合成: 3 张假图名字后面加 点 / 句号 / 一竖 18 张: 旧版全是 0, 新版全判可疑(JPEG 95~40 也是);
     ///       真图 307 张加同样的东西 1,540 张(含 JPEG / 缩放): 0 张可疑。11-17 对拍的 108,074 张图: 新旧结果和理由逐字一样。
     ///     缩放过的图不是苹果原图尺寸, 第 8 步不用(加点的假图缩放后又是 0), 所以一定传上传的原图。
+    ///  9. 转卡的 到账成功 页(2026-12-01 加; 11-27 起正常的转卡图转了终审 收款人姓名出现空格, 这一版以前返回 0 不判):
+    ///     金额下面那一行是 银行名 (尾号) 名字 ...... ¥ 金额, 第 4 步认不成 收款方 那一行时再看这一条。
+    ///     左边一串从 0.12W 以内起、右边金额到 0.85W 以后; 找 (数字): 左右括号窄(&lt;= 0.35 行高)、高(&gt;= 0.85 行高),
+    ///     中间 1~8 段都是矮的数字(&lt;= 0.82 行高, 下沿比括号下沿高 0.08 行高以上), 这一串宽 1.6~3.4 行高(4 位尾号约 2.4)。
+    ///     量 左括号前的空(银行名最后一个字或 ... 到左括号)和 右括号后的空(右括号到名字第一个字), 大的 / 行高 &gt;= 0.65 判可疑,
+    ///     不然正常; 两个空里有浮窗一类的东西判不了。拼音页(楷体, 括号矮)找不到, 照旧 0。
+    ///     真图(苹果 1320 / 1290 / 1179、安卓小图): 0.20~0.37, JPEG 95~40、缩 0.75 / 0.5 以后 &lt;= 0.40;
+    ///     合成: 左括号前 / 右括号后加宽到 0.65 以上全判可疑(JPEG、缩放以后也是)。
+    ///     不是这种行的, 结果和理由和上一版一模一样(本机 4,971 张逐张比过, 只有 6 张转卡页 0 -&gt; 1)。
     ///
     /// ★ 传上传的原图(不要先缩放、不要先转灰度): 要靠颜色分蓝底和白字。缩放过比例基本不变, 但字太小(行高 &lt; 12)判不了。
     /// 只读入参, 无静态可变状态, 可多线程调用。从文件读图请用 ImreadModes.Color。
@@ -215,7 +227,8 @@ namespace Ssp
             int valEnd = seg[seg.Count - 1].B;
             if (labX0 > 0.25 * W || !(2 * h <= lw && lw <= 4 * h) || valEnd < 0.75 * W)
             {
-                res.Reason = "这一行不像 收款方 ... 名字"; return res;
+                res.Reason = "这一行不像 收款方 ... 名字";
+                return CardLine(px, W, y0, y1, h, seg, k, res);
             }
 
             // 5. 每一段的宽、上沿、下沿
@@ -355,6 +368,100 @@ namespace Ssp
                 ? $"可疑: 名字和左括号之间空 {gap} 像素 = {txt} 个字高 >= 0.{GapMinPercent:00}(真图一般 0.1~0.5)"
                 : $"正常: 名字和左括号之间空 {gap} 像素 = {txt} 个字高";
             return EndRule8(res, h);
+        }
+
+        /// <summary>
+        /// 第 9 步(2026-12-01 加): 转卡的 到账成功 页, 金额下面那一行是 银行名 (尾号) 名字 ...... ¥ 金额。
+        /// 左边一串从 0.12W 以内起、右边金额到 0.85W 以后才算这种行; 找 (数字), 量左括号前和右括号后的空。
+        /// 找不到(拼音页楷体括号矮、别的页面)照旧是第 4 步的理由和 0, 和上一版一模一样。
+        /// </summary>
+        static PayeeSpaceResult CardLine(byte[] px, int W, int y0, int y1, int h, List<(int A, int B)> seg, int k, PayeeSpaceResult res)
+        {
+            res.CardLine = -1;
+            int nLeft = k + 1;
+            if (seg[0].A * 100 > 12 * W || seg[seg.Count - 1].B * 100 < 85 * W || nLeft < 4) return res;
+            res.CardLine = 0;
+            // 左边每一段的宽、上沿、下沿
+            var f = new List<(int A, int B, int Wd, int T, int Bt)>();
+            for (int i = 0; i < nLeft; i++)
+            {
+                int a = seg[i].A, b = seg[i].B, t = -1, bt = -1;
+                for (int y = y0; y < y1; y++)
+                {
+                    bool any = false;
+                    for (int x = a; x < b; x++) if (px[((long)y * W + x) * 3 + 2] >= InkR) { any = true; break; }
+                    if (any) { if (t < 0) t = y - y0; bt = y - y0 + 1; }
+                }
+                f.Add((a, b, b - a, t, bt));
+            }
+            // 括号: 窄(<= 0.35 行高)、高(>= 0.85 行高)
+            bool TallNarrow((int A, int B, int Wd, int T, int Bt) s) => s.Wd * 100 <= 35 * h && (s.Bt - s.T) * 100 >= 85 * h;
+            int fi = -1, fj = -1;
+            for (int i = 1; i < f.Count && fi < 0; i++)
+            {
+                if (!TallNarrow(f[i])) continue;
+                for (int j = i + 2; j < Math.Min(f.Count, i + 10); j++)
+                {
+                    if (!TallNarrow(f[j])) continue;
+                    // 中间都是数字: 矮(<= 0.82 行高)、上沿不高过左括号、下沿比左括号下沿高 0.08 行高以上; 这一串宽 1.6~3.4 行高
+                    bool ok = true;
+                    for (int q = i + 1; q < j; q++)
+                    {
+                        var s = f[q];
+                        if (!((s.Bt - s.T) * 100 <= 82 * h && s.T >= f[i].T && s.Bt * 100 <= f[i].Bt * 100 - 8 * h)) { ok = false; break; }
+                    }
+                    if (ok)
+                    {
+                        int wd = f[j - 1].B - f[i + 1].A;
+                        if (16 * h <= wd * 10 && wd * 10 <= 34 * h) { fi = i; fj = j; }
+                    }
+                    break;                  // 第一个右括号样子的段就是右括号, 不往后找
+                }
+            }
+            if (fi < 0) return res;
+            int g1 = f[fi].A - f[fi - 1].B;
+            int g2 = fj + 1 < f.Count ? f[fj + 1].A - f[fj].B : -1;
+            // 两个空里和底色差 > 40 的像素 >= 行高平方 / 40 的(盖着浮窗、悬浮球)判不了; 底色 = 左右两边中间那一大段空白的下中位数
+            int ga = seg[k].B, gb = seg[k + 1].A;
+            var bgc = new int[3];
+            for (int ch = 0; ch < 3; ch++)
+            {
+                var hist = new int[256];
+                for (int y = y0; y < y1; y++)
+                    for (int x = ga; x < gb; x++) hist[px[((long)y * W + x) * 3 + ch]]++;
+                int need = ((y1 - y0) * (gb - ga) + 1) / 2, acc = 0, v = 0;
+                for (; v < 256; v++) { acc += hist[v]; if (acc >= need) break; }
+                bgc[ch] = v;
+            }
+            int m = Math.Max(2, h / 10);
+            var areas = new (int Xa, int Xb)[] { (f[fi - 1].B + m, f[fi].A - m), (f[fj].B + m, g2 >= 0 ? f[fj + 1].A - m : 0) };
+            foreach (var (xa, xb) in areas)
+            {
+                if (xb <= xa) continue;
+                int c = 0;
+                for (int y = y0; y < y1; y++)
+                    for (int x = xa; x < xb; x++)
+                    {
+                        long o = ((long)y * W + x) * 3;
+                        int d = Math.Abs(px[o] - bgc[0]) + Math.Abs(px[o + 1] - bgc[1]) + Math.Abs(px[o + 2] - bgc[2]);
+                        if (d > NonBgDist) c++;
+                    }
+                if (c * 40 >= h * h) { res.Reason = "转卡那一行 括号旁边的空白里有东西(浮窗一类), 量不准"; return res; }
+            }
+            res.CardLine = 1;
+            res.CardGapLeft = g1; res.CardGapRight = g2;
+            int gap = Math.Max(g1, g2);
+            res.Measured = true;
+            res.Gap = gap;
+            res.Ratio = (double)gap / h;
+            res.BracketLeft = f[fi].A; res.NameRight = f[fi - 1].B;
+            res.Verdict = gap * 100 >= GapMinPercent * h ? PayeeSpaceVerdict.Suspicious : PayeeSpaceVerdict.Ok;
+            string Pct(int g) { int q = (g * 200 + h) / (2 * h); return $"{q / 100}.{q % 100:00}"; }
+            string txt = $"左括号前空 {g1} 像素 = {Pct(g1)} 个字高" + (g2 >= 0 ? $", 右括号后空 {g2} 像素 = {Pct(g2)} 个字高" : "");
+            res.Reason = res.Verdict == PayeeSpaceVerdict.Suspicious
+                ? $"可疑: 转卡那一行 {txt}, 大的 >= 0.{GapMinPercent:00}(真图 0.2~0.4)"
+                : $"正常: 转卡那一行 {txt}";
+            return res;
         }
 
         /// <summary>第 6、7 步出了结果(判不了 / 正常 / 可疑)以后: 第 8 步判中、而第 7 步还没判可疑 -> 改判可疑, 原来的理由接在后面。</summary>
