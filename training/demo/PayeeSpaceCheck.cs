@@ -8,9 +8,9 @@ namespace Ssp
 {
     public enum PayeeSpaceVerdict
     {
-        CannotDetermine = 0,   // 判不了(不是这个页面、名字是标点 / 表情 / 太窄的字、图太小), 走正常流程
+        CannotDetermine = 0,   // 判不了(不是这个页面、名字是标点 / 表情 / 太窄的字、昵称自带空格、图太小), 走正常流程
         Ok = 1,                // 名字和左括号之间的空白正常
-        Suspicious = 2,        // 名字和左括号之间空一大块, 或者(苹果原图尺寸)右括号离右边远一截(假图)
+        Suspicious = 2,        // 名字和左括号之间空一大块, 或者(苹果原图尺寸)右括号离右边远一截, 或者转卡那一行左括号前空一大块(假图)
     }
 
     public sealed class PayeeSpaceResult
@@ -28,8 +28,8 @@ namespace Ssp
         public int EndRule = -1;     // 第 8 步: -1 不适用(没走到第 5 步 / 不是苹果原图尺寸 / 字号不常规), 0 右括号右边不干净不用, 1 用了
         public bool EndHit;          // 第 8 步判中: EndGap * 100 >= EndMaxPercent * 行高
         // 第 9 步(转卡的 到账成功 页, 2026-12-01 加): 银行名 (尾号) 名字 那一行
-        public int CardLine = -2;    // -2 没走到第 4 步 / -1 不是左右贴边的一行 / 0 是这种行但没找到 (数字) 或空白里有东西 / 1 量到了
-        public int CardGapLeft = -1, CardGapRight = -1;   // 左括号前的空 / 右括号后的空(像素, -1 没量); Gap = 大的那个
+        public int CardLine = -2;    // -2 没走到第 4 步 / -1 不是左右贴边的一行 / 0 是这种行但没找到 (数字) 名字 或空白里有东西 / 1 量到了
+        public int CardGapLeft = -1, CardGapRight = -1;   // 左括号前的空 / 右括号后的空(像素, -1 没量); Gap = 左括号前的空(只按它判)
         public string Reason = "";
     }
 
@@ -49,7 +49,7 @@ namespace Ssp
     ///         最后一个字是 月 日 一类(右边留白多)、拉丁字母、＆ 0.45~0.50;
     ///         &gt;= 0.65 只有 1 张: 昵称自己带了几个空格(晨SIR   (**英), 1.19), 这种分不出来。
     ///     服务器 11 月白图随机 3 万张: 0 张量到(没有蓝色页头)。本机真图 3,302 张整页(7~11 月): 0 张可疑。
-    /// Gap / 行高 &gt;= GapMinPercent / 100(0.65, 真图最高 0.50 和假图 0.81 中间)判可疑。
+    /// Gap / 行高 &gt;= GapMinPercent / 100(0.65, 真图最高 0.50 和假图 0.81 中间)而且右括号离右边 &gt;= 2.30 个字高判可疑。
     ///
     /// 做法(和 training/payee_space_check.py 一步一步对应, 改一边要同步改另一边):
     ///  1. 页头: 从 0.12H 往下找第一行"蓝底像素不到一半宽"的行, 那以上是蓝色页头(最多到 0.55H, 不到 0.15H 判不了)。
@@ -69,7 +69,11 @@ namespace Ssp
     ///     名字和括号之间(两边各让 max(2, 行高/10) 像素)和底色差 &gt; 40 的像素 &gt;= 行高平方 / 40(蓝色、灰色表情 💤 👤);
     ///       底色 = 标签和取值之间那一大段空白每个通道的下中位数
     ///       (服务器上这条挡掉 11 张; 没有它按 0.65 会误判 5 张, 1.37~1.70)。
-    ///  7. Gap = 左括号左沿 - 名字右沿; Gap * 100 &gt;= GapMinPercent * 行高 判可疑(整数比较)。
+    ///  7. Gap = 左括号左沿 - 名字右沿; Gap * 100 &gt;= GapMinPercent * 行高 判可疑(整数比较),
+    ///     但右括号离图右边 &lt; 2.30 个字高(排版和真图一样)的改判不了(2026-12-02 加, 见下面普查和 EndRule8):
+    ///     服务器 11-04..11-20 蓝图 334,848 张, 上一版判可疑 150 张: 第 8 步中的 134 张全是 11-17 那个假图模板;
+    ///     只有第 7 步中的 16 张里 15 张是真图昵称自己带空格(WYB  (*聪)、7    (**勒), 行尾 1.53~1.93), 1 张是假图模板缩过
+    ///     (行尾 2.82, 照样判)。经理 11-17 的 3 张假图行尾 2.71, 经理截的 780x1280 图 6.8, 都照样判可疑。
     ///  8. 行尾(2026-11-21 加; 走到第 5 步就量, 第 6、7 步出结果以后再用, 第 7 步已经可疑的不改):
     ///     只在苹果原图截图尺寸 + 常规字号(行高 / 倍数 12.5~17.5: 3 倍屏 38~52 像素, 2 倍屏 25~35)时用。
     ///     EndGap = 图宽 - 这一行最右的墨(右括号右沿); EndGap * 100 &gt;= EndMaxPercent * 行高 判可疑(第 6 步判不了的也一样)。
@@ -91,12 +95,18 @@ namespace Ssp
     ///  9. 转卡的 到账成功 页(2026-12-01 加; 11-27 起正常的转卡图转了终审 收款人姓名出现空格, 这一版以前返回 0 不判):
     ///     金额下面那一行是 银行名 (尾号) 名字 ...... ¥ 金额, 第 4 步认不成 收款方 那一行时再看这一条。
     ///     左边一串从 0.12W 以内起、右边金额到 0.85W 以后; 找 (数字): 左右括号窄(&lt;= 0.35 行高)、高(&gt;= 0.85 行高),
-    ///     中间 1~8 段都是矮的数字(&lt;= 0.82 行高, 下沿比括号下沿高 0.08 行高以上), 这一串宽 1.6~3.4 行高(4 位尾号约 2.4)。
-    ///     量 左括号前的空(银行名最后一个字或 ... 到左括号)和 右括号后的空(右括号到名字第一个字), 大的 / 行高 &gt;= 0.65 判可疑,
-    ///     不然正常; 两个空里有浮窗一类的东西判不了。拼音页(楷体, 括号矮)找不到, 照旧 0。
-    ///     真图(苹果 1320 / 1290 / 1179、安卓小图): 0.20~0.37, JPEG 95~40、缩 0.75 / 0.5 以后 &lt;= 0.40;
-    ///     合成: 左括号前 / 右括号后加宽到 0.65 以上全判可疑(JPEG、缩放以后也是)。
+    ///     中间 1~8 段都是矮的数字(&lt;= 0.82 行高, 下沿比括号下沿高 0.08 行高以上), 这一串宽 1.6~3.4 行高(4 位尾号约 2.4),
+    ///     右括号后面还要有字(名字)。
+    ///     量 左括号前的空(银行名最后一个字或 ... 到左括号), / 行高 &gt;= 0.65 判可疑, 不然正常。
+    ///     右括号后的空(右括号到名字第一个字)也量, 只记下来不用来判: 名字第一个字是 卜 的, 卜 左边本来空一大块, 真图到 0.66。
+    ///     两个空里有浮窗一类的东西判不了。拼音页(楷体, 括号矮)找不到, 照旧 0。
+    ///     真图(苹果 1320 / 1290 / 1179、安卓小图): 0.20~0.35, JPEG 95~40、缩 0.75 / 0.5 以后 &lt;= 0.40;
+    ///     合成: 左括号前加宽到 0.65 以上全判可疑(JPEG、缩放以后也是)。
     ///     不是这种行的, 结果和理由和上一版一模一样(本机 4,971 张逐张比过, 只有 6 张转卡页 0 -&gt; 1)。
+    ///     服务器普查(2026-12-02, 11-04..11-20 蓝图随机 334,848 张): 转卡那一行量到 132,257 张(苹果尺寸 80,688);
+    ///       左括号前 / 行高 苹果 p99 0.317、p99.9 0.333, 安卓最高 0.514; &gt;= 0.65 只有 3 张, 都是全角括号 银行（尾号）名字
+    ///       (真图是半角加空格), 其中 2 张 YenCheck 也判 2; 别的转卡页全判正常。
+    ///       右括号后 &gt;= 0.45 的里面 卜 开头的名字 21 张(0.46~0.66), 所以右括号后的空不用来判。
     ///
     /// ★ 传上传的原图(不要先缩放、不要先转灰度): 要靠颜色分蓝底和白字。缩放过比例基本不变, 但字太小(行高 &lt; 12)判不了。
     /// 只读入参, 无静态可变状态, 可多线程调用。从文件读图请用 ImreadModes.Color。
@@ -372,8 +382,8 @@ namespace Ssp
 
         /// <summary>
         /// 第 9 步(2026-12-01 加): 转卡的 到账成功 页, 金额下面那一行是 银行名 (尾号) 名字 ...... ¥ 金额。
-        /// 左边一串从 0.12W 以内起、右边金额到 0.85W 以后才算这种行; 找 (数字), 量左括号前和右括号后的空。
-        /// 找不到(拼音页楷体括号矮、别的页面)照旧是第 4 步的理由和 0, 和上一版一模一样。
+        /// 左边一串从 0.12W 以内起、右边金额到 0.85W 以后才算这种行; 找 (数字) 和后面的名字, 量左括号前和右括号后的空,
+        /// 只按左括号前的空判。找不到(拼音页楷体括号矮、商户名、别的页面)照旧是第 4 步的理由和 0, 和上一版一模一样。
         /// </summary>
         static PayeeSpaceResult CardLine(byte[] px, int W, int y0, int y1, int h, List<(int A, int B)> seg, int k, PayeeSpaceResult res)
         {
@@ -418,9 +428,9 @@ namespace Ssp
                     break;                  // 第一个右括号样子的段就是右括号, 不往后找
                 }
             }
-            if (fi < 0) return res;
+            if (fi < 0 || fj + 1 >= f.Count) return res;      // 没找到 (数字), 或者右括号后面没有名字
             int g1 = f[fi].A - f[fi - 1].B;
-            int g2 = fj + 1 < f.Count ? f[fj + 1].A - f[fj].B : -1;
+            int g2 = f[fj + 1].A - f[fj].B;
             // 两个空里和底色差 > 40 的像素 >= 行高平方 / 40 的(盖着浮窗、悬浮球)判不了; 底色 = 左右两边中间那一大段空白的下中位数
             int ga = seg[k].B, gb = seg[k + 1].A;
             var bgc = new int[3];
@@ -434,7 +444,7 @@ namespace Ssp
                 bgc[ch] = v;
             }
             int m = Math.Max(2, h / 10);
-            var areas = new (int Xa, int Xb)[] { (f[fi - 1].B + m, f[fi].A - m), (f[fj].B + m, g2 >= 0 ? f[fj + 1].A - m : 0) };
+            var areas = new (int Xa, int Xb)[] { (f[fi - 1].B + m, f[fi].A - m), (f[fj].B + m, f[fj + 1].A - m) };
             foreach (var (xa, xb) in areas)
             {
                 if (xb <= xa) continue;
@@ -450,29 +460,45 @@ namespace Ssp
             }
             res.CardLine = 1;
             res.CardGapLeft = g1; res.CardGapRight = g2;
-            int gap = Math.Max(g1, g2);
+            // 只按左括号前的空判; 右括号后的空只记下来(名字第一个字是 卜 的真图到 0.66, 和加宽的分不开)
             res.Measured = true;
-            res.Gap = gap;
-            res.Ratio = (double)gap / h;
+            res.Gap = g1;
+            res.Ratio = (double)g1 / h;
             res.BracketLeft = f[fi].A; res.NameRight = f[fi - 1].B;
-            res.Verdict = gap * 100 >= GapMinPercent * h ? PayeeSpaceVerdict.Suspicious : PayeeSpaceVerdict.Ok;
-            string Pct(int g) { int q = (g * 200 + h) / (2 * h); return $"{q / 100}.{q % 100:00}"; }
-            string txt = $"左括号前空 {g1} 像素 = {Pct(g1)} 个字高" + (g2 >= 0 ? $", 右括号后空 {g2} 像素 = {Pct(g2)} 个字高" : "");
+            res.Verdict = g1 * 100 >= GapMinPercent * h ? PayeeSpaceVerdict.Suspicious : PayeeSpaceVerdict.Ok;
+            int q1 = (g1 * 200 + h) / (2 * h);         // 比例 * 100 四舍五入, 整数算, 和 Python 一样
+            string txt = $"左括号前空 {g1} 像素 = {q1 / 100}.{q1 % 100:00} 个字高";
             res.Reason = res.Verdict == PayeeSpaceVerdict.Suspicious
-                ? $"可疑: 转卡那一行 {txt}, 大的 >= 0.{GapMinPercent:00}(真图 0.2~0.4)"
+                ? $"可疑: 转卡那一行 {txt} >= 0.{GapMinPercent:00}(真图一般 0.1~0.35)"
                 : $"正常: 转卡那一行 {txt}";
             return res;
         }
 
-        /// <summary>第 6、7 步出了结果(判不了 / 正常 / 可疑)以后: 第 8 步判中、而第 7 步还没判可疑 -> 改判可疑, 原来的理由接在后面。</summary>
+        /// <summary>
+        /// 第 6、7 步出了结果(判不了 / 正常 / 可疑)以后:
+        /// (a) 第 7 步判了可疑(名字和左括号之间空一大块), 但右括号离右边 &lt; 2.30 个字高(排版和真图一样): 改判不了。
+        ///     2026-12-02 服务器普查: 只靠第 7 步判可疑的 16 张里 15 张是真图昵称自己带空格, 行尾 1.53~1.93;
+        ///     1 张假图模板缩过, 行尾 2.82 照样判。假图模板全角右括号右边自己带一大块空, 行尾 2.6 以上。不分尺寸。
+        /// (b) 第 8 步判中、而第 7 步还没判可疑 -&gt; 改判可疑, 原来的理由接在后面。
+        /// </summary>
         static PayeeSpaceResult EndRule8(PayeeSpaceResult res, int h)
         {
-            if (res.EndHit && res.Verdict != PayeeSpaceVerdict.Suspicious)
+            int e = res.EndGap;
+            int q = (e * 200 + h) / (2 * h);
+            string etxt = $"右括号离右边 {e} 像素 = {q / 100}.{q % 100:00} 个字高";
+            string lim = $"{EndMaxPercent / 100}.{EndMaxPercent % 100:00}";
+            if (res.Verdict == PayeeSpaceVerdict.Suspicious && e * 100 < EndMaxPercent * h)
             {
-                int e = res.EndGap;
-                int q = (e * 200 + h) / (2 * h);
+                int g = res.Gap;
+                int qg = (g * 200 + h) / (2 * h);
+                res.Verdict = PayeeSpaceVerdict.CannotDetermine;
+                res.Reason = $"名字和左括号之间空 {g} 像素 = {qg / 100}.{qg % 100:00} 个字高, 但{etxt} < {lim}"
+                    + "(排版和真图一样, 像昵称自己带空格), 不判";
+            }
+            else if (res.EndHit && res.Verdict != PayeeSpaceVerdict.Suspicious)
+            {
                 res.Verdict = PayeeSpaceVerdict.Suspicious;
-                res.Reason = $"可疑: 右括号离右边 {e} 像素 = {q / 100}.{q % 100:00} 个字高 >= {EndMaxPercent / 100}.{EndMaxPercent % 100:00}"
+                res.Reason = $"可疑: {etxt} >= {lim}"
                     + $"(苹果原图尺寸真图 1.8~2.05, 假图全角括号 2.6 以上); 空白那条: {res.Reason}";
             }
             return res;
