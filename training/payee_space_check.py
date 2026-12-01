@@ -83,7 +83,7 @@ r"""收款方空白检查 —— PayeeSpaceCheck.cs 的 Python 参考实现 + �
     python -u training/payee_space_check.py --scan E:/BlueImages --since 20261101 --workers 16 --max-minutes 60 ^
         --out E:/_move_logs/space_1121/blue.csv --crops E:/_move_logs/space_1121/crops
     小图存哪些: 可疑全部 / 第 8 步右边不干净全部 / 行尾 >= 2.10 全部 / 苹果尺寸第 6 步判不了的全部 / 苹果尺寸其余抽 1/200;
-    第 9 步: 转卡可疑全部 / 转卡比例 >= 0.40 全部 / 转卡其余抽 1/100 / 像转卡行但没量到的抽 1/10。
+    第 9 步: 转卡可疑全部 / 转卡比例 >= 0.40 全部 / 转卡其余抽 1/100 / 像转卡行但没量到的抽 1/40(空白里有东西的全存)。
     --originals 目录: 可疑和转卡比例 >= 0.40 的整页原图(最多约 300 张)。
 和 training/demo/PayeeSpaceCheck.cs 逐步对应, 改一边要同步改另一边。
 """
@@ -465,7 +465,7 @@ def score_one(path):
                 elif hsh % 100 == 0:
                     b = "CARD_SAMPLE"
             elif card == 0:
-                b = "CARD_NOTFOUND" if hsh % 10 == 0 or "浮窗" in r["reason"] else None
+                b = "CARD_NOTFOUND" if hsh % 40 == 0 or "浮窗" in r["reason"] else None
             elif r["v"] == 2:
                 b = "SUSP"
             elif r.get("end_rule") == 0:
