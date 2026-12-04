@@ -41,13 +41,42 @@ r"""账单详情页 "标签  请选择 >" 下面 "为您推荐" 气泡的小尖�
     新假图上 111(请选择 和 > 横着的间距)是正常的(gap/W 0.0283), 造假工具把那条改好了, 只剩尖角这里不对。
   本机分得开, 但只差 1~2 个像素(0.0097 对 0.0111), 门槛要等服务器全部白图的真图分布定。
 
-这个文件现在只做 量 + 普查, 不判。
+服务器普查(2026-12-04, F:/download2/OtherImages 11-04~11-20 白图, 随机 425,984 张, 量到 122,756 张)
+---------------------------------------------------------------------------------------------------
+  * 111 老造假工具的假图(> 箭头间距 / W < 0.0175)量到 374 张, 369 张字底到尖角 >= 0.0095 W: 尖角远是造假工具的老毛病。
+  * ★ 111 正常、字底到尖角又大的, 多数是真图换了字体(毛笔字、手写体、粗体、小字号): 请选择 的墨迹底高低跟着字体变,
+    比如 1264x2800 有 10 张 15 像素(0.0119 W), 都是同一种字体的真图。只按字底量, 门槛放哪儿都会误判。
+  * 所以加第二个参照: 右边的 > 箭头(图标, 换字体不变)。箭头中心 = 箭头框里按墨迹深浅加权的行中心,
+    d_ac = 尖角顶 - 箭头中心。换字体只动字底那一项; 字放大时字底到尖角变小、箭头到尖角变大(反方向);
+    只有气泡整个往下挪(造假)两项一起变大。
+        箭头中心到尖角 / 尖角高(dac_nh):  随机真图 1,812 张 最大 0.724, 换字体的 0.65~0.69,
+                                          111 老假图 369 张全部 >= 0.741, 经理 12-03 新假图 0.764~0.803(各种压缩缩放)
+  * 又一张 1228x2700 的真图(字号调小: 字高 27 对同尺寸 39, 尖角 33 对 39, 箭头一样 22): 尖角跟着字号变小, dac_nh 0.762 过线,
+    但按页面宽算 d_ac / W 0.0205 正常 -> 第三条: 箭头中心到尖角 / 页面宽(dac_w) 也要大。
+        随机真图 dac_w 最大 0.0243(p99.9 0.0227), 新假图 0.0246~0.0255, 111 老假图 0.0233 起。
+
+判法(按这次普查定的, 三条同时过线才判可疑)
+----------------------------------------
+    (字底到尖角 - 1 像素) / W        >= 0.0105
+    (箭头中心到尖角 - 0.5 像素) / 尖角高 >= 0.74
+    (箭头中心到尖角 - 0.5 像素) / W  >= 0.0235
+  减的 1 / 0.5 像素 = "再量短一点也还过线"(111 那样); 箭头那边只减半个: 减一个的话 600 宽的假图(TG 转发那种)量不到。
+  这次普查 12.3 万张量到的页面里判可疑 101 张: 99 张 111 老假图, 2 张 111 正常的(851x1848、864x2016, 都是只出现一次的
+  怪尺寸、缩放糊过, 尖角比真图远 1.5 倍以上)。新假图原图和 JPEG 95~40、缩 0.75 / 0.6 / 0.5、TG 6 张 18/18 判可疑;
+  10-14 假图 f2 10/12; 苹果真图 true.png 和它的变体 0/16。
+  判不了(0): 没有 标签 那一行的气泡(选过标签的页面没有气泡)、尖角高 < 14 像素(图被缩小过)、尖角大小不对、
+            箭头量不到、三条都过线但差在半个到一个像素以内、拼音页(只在要判可疑时才查)。
+
+和 demo/NotchGapCheck.cs 逐步对应, 改一边要同步改另一边。
+★ 为了和 C# 逐位一样: 灰度用 float64, 3x3 模糊自己算([1 2 1] / 4, 边上镜像 = OpenCV 默认), 直线拟合用顺序求和的公式,
+  去残差最大的 20% 用稳定排序(残差一样按行号)。
 
 用法
 ----
     单张:   python training/notch_scan.py 图1 图2 ...
     普查:   python -u training/notch_scan.py --scan F:/download2/OtherImages --seed 1204 --workers 16 --max-minutes 90 ^
                 --out E:/_move_logs/notch_1204/notch.csv --crops E:/_move_logs/notch_1204/crops --originals E:/_move_logs/notch_1204/orig
+    只看上次没看过的: 再加 --exclude-csv 上次的 notch.csv
 """
 from __future__ import annotations
 
@@ -68,16 +97,64 @@ import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from arrow_scan import IOS_RES, find_rows, read_image  # noqa: E402
+from arrow_scan import IOS_RES, _is_pinyin_page, find_rows, read_image  # noqa: E402
 
 cv2.setNumThreads(1)
 EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 UPLOAD_DAY = re.compile(r"_(20\d{6})\d{6}\.")
 
-# 普查报表里数一数各条线以上有多少页(还没定门槛)
+# 判法(2026-12-04 服务器普查定的, 见上面说明): 三条同时过线才判可疑
+GAP_W_MIN = 0.0105          # (字底到尖角 - GAP_FIRM) / W
+DAC_NH_MIN = 0.74           # (箭头中心到尖角 - DAC_FIRM) / 尖角高
+DAC_W_MIN = 0.0235          # (箭头中心到尖角 - DAC_FIRM) / W
+GAP_FIRM = 1.0              # 再量短这么多像素也还过线才算
+DAC_FIRM = 0.5
+MIN_NOTCH_H = 14            # 尖角高小于这个像素数不判: 图被缩小过
+NH_W_RANGE = (0.026, 0.040)  # 尖角高 / W 要在这个范围(真图 0.0258~0.0357, 假图 0.030~0.034), 不然不像 为您推荐 气泡
+ARROW_INK = 12              # 算箭头中心时, 比底色暗这么多以上的才算墨迹
+VERDICT = {0: "CannotDetermine", 1: "Ok", 2: "Suspicious"}
+
+# 普查报表里数一数各条线以上有多少页
 GAP_W_LINES = (0.0090, 0.0095, 0.0100, 0.0105, 0.0110, 0.0115, 0.0120)
-CROP_GAP_W = 0.0095         # gap / 页面宽 >= 这个的全部存小图(真图本机最大 0.0097, 假图 0.0119~0.0125)
-ORIG_GAP_W = 0.0105         # >= 这个的存整页原图(最多 --max-originals 张, 大的优先)
+CROP_GAP_W = 0.0095         # gap / 页面宽 >= 这个的全部存小图(判可疑的也存)
+ORIG_GAP_W = 0.0105         # (老普查用的)
+
+
+def _blur3(a):
+    """3x3 高斯模糊([1 2 1] / 4 两个方向), 边上镜像不重复边上那个像素(= OpenCV 默认 BORDER_REFLECT_101)。
+    值都是整数 / 16, float64 算没有舍入, C# 照写逐位一样。"""
+    p = np.pad(a, ((1, 1), (0, 0)), mode="reflect") if a.shape[0] > 1 else np.repeat(a, 3, axis=0)
+    v = p[:-2] + 2 * p[1:-1] + p[2:]
+    p = np.pad(v, ((0, 0), (1, 1)), mode="reflect") if a.shape[1] > 1 else np.repeat(v, 3, axis=1)
+    return (p[:, :-2] + 2 * p[:, 1:-1] + p[:, 2:]) / 16.0
+
+
+def _fit(xs, ys):
+    """最小二乘直线 y = s * x + a, 顺序求和(C# 照写逐位一样)。"""
+    n = len(xs)
+    sx = sy = sxx = sxy = 0.0
+    for x, y in zip(xs, ys):
+        sx += x
+        sy += y
+        sxx += x * x
+        sxy += x * y
+    den = n * sxx - sx * sx
+    s = (n * sxy - sx * sy) / den
+    return s, (sy - s * sx) / n
+
+
+def _arrow_centre(g, r, bg, H):
+    """> 箭头的中心(竖直方向, 连续坐标): 箭头框(行带上下各多 3 行)里, 比 bg 暗 ARROW_INK 以上的像素按暗多少加权, 行中心 y + 0.5 的平均。
+    箭头是图标, 换字体不变, 拿它当参照不受 请选择 字体影响。量不到返回 None。"""
+    ya, yb = max(0, r["y"] - 3), min(H, r["y"] + r["h"] + 3)
+    xa = r["arrow_left"]
+    w = bg - g[ya:yb, xa:xa + r["arrow_w"]]
+    w[w < ARROW_INK] = 0.0
+    srow = w.sum(axis=1)
+    tot = float(srow.sum())
+    if tot <= 0:
+        return None
+    return ya + float((srow * (np.arange(len(srow)) + 0.5)).sum()) / tot
 
 
 def _bubble_below(g, r, W, H):
@@ -127,7 +204,7 @@ def _bubble_below(g, r, W, H):
     if last - tb_run < 6:
         return None, "字和气泡之间太窄"
     y_a, y_b = max(0, tb_run - 1), min(H, last + 2)          # 多拿上下各一行给模糊用
-    sm = cv2.GaussianBlur(g[y_a:y_b, tx0:tx1], (3, 3), 0)[tb_run + 1 - y_a:last + 1 - y_a]
+    sm = _blur3(g[y_a:y_b, tx0:tx1])[tb_run + 1 - y_a:last + 1 - y_a]
     dark = sm < mid
     # 尖角中心: 最下面 4 行里最宽的那一段的中点
     def runs_of(row):
@@ -171,15 +248,15 @@ def _bubble_below(g, r, W, H):
         i -= 1
     if len(ys) < 4:
         return None, "尖角太矮, 量不了"
-    ys = np.array(ys, float) + 0.5                     # 行中心
-    ws = np.array(ws, float)
-    s, a = np.polyfit(ys, ws, 1)
-    # 去掉残差最大的 20% 再拟合一次(个别行被噪点多算一两个像素)
-    keep = np.argsort(np.abs(ws - (s * ys + a)))[:max(4, int(np.ceil(0.8 * len(ys))))]
-    s, a = np.polyfit(ys[keep], ws[keep], 1)
+    ys = [y + 0.5 for y in ys]                         # 行中心
+    s, a = _fit(ys, ws)
+    # 去掉残差最大的 20% 再拟合一次(个别行被噪点多算一两个像素); 残差一样的按先后(稳定排序), 留下的按原来顺序求和
+    res0 = [abs(w - (s * y + a)) for y, w in zip(ys, ws)]
+    keep = sorted(sorted(range(len(ys)), key=lambda k: res0[k])[:max(4, -(-4 * len(ys) // 5))])
+    s, a = _fit([ys[k] for k in keep], [ws[k] for k in keep])
     if not (1.4 <= s <= 2.8):
         return None, f"不像 45 度尖角(每行加宽 {s:.2f})"
-    resid = float(np.abs(ws[keep] - (s * ys[keep] + a)).max())
+    resid = max(abs(ws[k] - (s * ys[k] + a)) for k in keep)
     if resid > max(2.0, 0.08 * wmax):
         return None, f"尖角边不直(残差 {resid:.1f})"
     apex = -a / s                                    # 宽 = 0 的地方 = 尖角顶
@@ -197,23 +274,48 @@ def _bubble_below(g, r, W, H):
     notch_h = body - apex
     if gap < -1:
         return None, "尖角顶在字底上面"
-    return {"y": y0, "h": h, "text_left": xl, "text_right": xr, "arrow_right": xa, "tb": tb, "apex": round(apex, 2),
-            "body": round(body, 2), "gap": round(gap, 2), "notch_h": round(notch_h, 2), "slope": round(s, 3),
-            "resid": round(resid, 2), "bg": round(bg, 1), "bubble": round(bl, 1), "cx_rel": round((cx - xl) / max(1, xr - xl), 3),
+    # 第二个参照: > 箭头的中心(图标, 换字体不变)
+    ac = _arrow_centre(g, r, bg, H)
+    if ac is None:
+        return None, "箭头量不到"
+    # 这里的数都不取整(判的时候用); 写 CSV 时在 measure_img 里取整
+    return {"y": y0, "h": h, "text_left": xl, "text_right": xr, "arrow_right": xa, "tb": tb, "apex": apex,
+            "body": body, "gap": gap, "notch_h": notch_h, "slope": s, "resid": resid, "bg": bg, "bubble": bl,
+            "cx_rel": (cx - xl) / max(1, xr - xl), "ac": ac, "d_ac": apex - ac,
             "ar_gap": r["gap"], "ar_h": r["arrow_h"]}, ""
 
 
+def decide(m, W):
+    """m = _bubble_below 量到的一行(不取整的数)。返回 (v, 理由): 2 可疑 / 1 正常 / 0 判不了。
+    拼音页要另外查, 只在要判 2 的时候(见 measure_img)。"""
+    gap, d_ac, nh = m["gap"], m["d_ac"], m["notch_h"]
+    if nh < MIN_NOTCH_H:
+        return 0, f"尖角只有 {nh:.1f} 像素高, 图被缩小过, 不判"
+    if not (NH_W_RANGE[0] <= nh / W <= NH_W_RANGE[1]):
+        return 0, f"尖角高是页面宽的 {nh / W:.4f}, 不像 为您推荐 气泡, 不判"
+    txt = (f"字底到尖角 {gap:.1f} 像素 = 页面宽的 {gap / W:.4f}, 箭头中心到尖角 {d_ac:.1f} 像素 = 尖角高的 {d_ac / nh:.2f} 倍"
+           f" = 页面宽的 {d_ac / W:.4f}")
+    firm = ((gap - GAP_FIRM) / W >= GAP_W_MIN and (d_ac - DAC_FIRM) / nh >= DAC_NH_MIN
+            and (d_ac - DAC_FIRM) / W >= DAC_W_MIN)
+    if firm:
+        return 2, "尖角离 请选择 太远(气泡整个往下挪了): " + txt
+    if gap / W >= GAP_W_MIN and d_ac / nh >= DAC_NH_MIN and d_ac / W >= DAC_W_MIN:
+        return 0, txt + ", 三条都过线但差在测量误差以内, 不判"
+    return 1, "正常: " + txt
+
+
 def measure_img(bgr, path=""):
-    """返回一行结果: found 1 = 量到了; 0 = 没量(why 写原因)。"""
+    """返回一行结果: found 1 = 量到了; 0 = 没量(why 写原因)。v / verdict / reason = 判的结果(2 可疑 1 正常 0 判不了)。"""
     H, W = bgr.shape[:2]
-    out = {"path": path, "W": W, "H": H, "ios": int((W, H) in IOS_RES), "found": 0, "why": ""}
+    out = {"path": path, "W": W, "H": H, "ios": int((W, H) in IOS_RES), "found": 0, "why": "", "v": 0,
+           "verdict": VERDICT[0], "reason": ""}
     if W < 500 or H < 1.5 * W:
-        out["why"] = "不是手机竖屏图"
+        out["why"] = out["reason"] = "不是手机竖屏图"
         return out
-    g = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    g = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype(np.float64)
     rows = find_rows(bgr)
     if not rows:
-        out["why"] = "没有 灰字 + > 的行"
+        out["why"] = out["reason"] = "没有 灰字 + > 的行"
         return out
     got, whys = [], []
     for r in rows:
@@ -225,25 +327,40 @@ def measure_img(bgr, path=""):
     if not got:
         # 有气泡但没量成的原因优先报(比 "下面没有气泡" 有用)
         pri = [w for w in whys if w not in ("下面没有气泡", "字下面不是白底", "下面没有地方")]
-        out["why"] = (pri or whys or ["?"])[-1]
+        out["why"] = out["reason"] = (pri or whys or ["?"])[-1]
         return out
-    res = got[-1] if len(got) == 1 else min(got, key=lambda x: x["resid"])
+    # 好几行都量到了(很少): 拟合残差最小的那行; 一样的取先找到的
+    res = got[0]
+    for x in got[1:]:
+        if x["resid"] < res["resid"]:
+            res = x
+    v, reason = decide(res, W)
+    if v == 2 and _is_pinyin_page(bgr):
+        # 拼音模式整个版面大一号, 没量过几张, 不判(和 111 一样只在要判可疑时才查)
+        v, reason = 0, reason.split(": ", 1)[-1] + ", 但是拼音页, 不判"
     out.update(res)
+    for k, nd in (("apex", 2), ("body", 2), ("gap", 2), ("notch_h", 2), ("slope", 3), ("resid", 2), ("bg", 1), ("bubble", 1),
+                  ("cx_rel", 3), ("ac", 2), ("d_ac", 2)):
+        out[k] = round(res[k], nd)
     out["n_cand"] = len(got)
     out["found"] = 1
+    out["v"], out["verdict"], out["reason"] = v, VERDICT[v], reason
+    out["_raw"] = res                    # 不取整的数(和 C# 逐位对比用, 不写 CSV)
     out["gap_w"] = round(res["gap"] / W, 5)
     out["gap_nh"] = round(res["gap"] / res["notch_h"], 4) if res["notch_h"] > 0 else ""
     out["gap_h"] = round(res["gap"] / res["h"], 4)
     out["body_w"] = round((res["body"] - (res["tb"] + 1)) / W, 5)
     out["nh_w"] = round(res["notch_h"] / W, 5)
+    out["dac_nh"] = round(res["d_ac"] / res["notch_h"], 4) if res["notch_h"] > 0 else ""
+    out["dac_w"] = round(res["d_ac"] / W, 5)
     out["ar_gw"] = round(res["ar_gap"] / W, 5)
     out["ar_r"] = round(res["ar_gap"] / res["ar_h"], 4) if res["ar_h"] else ""
     return out
 
 
-COLS = ["path", "W", "H", "ios", "found", "why", "gap_w", "gap", "gap_nh", "gap_h", "body_w", "nh_w", "notch_h", "slope", "resid",
-        "bg", "bubble", "cx_rel", "tb", "apex", "body", "y", "h", "text_left", "text_right", "arrow_right", "ar_gap", "ar_h", "ar_gw",
-        "ar_r", "n_cand"]
+COLS = ["path", "W", "H", "ios", "found", "why", "v", "verdict", "gap_w", "dac_nh", "dac_w", "gap", "d_ac", "ac", "gap_nh", "gap_h",
+        "body_w", "nh_w", "notch_h", "slope", "resid", "bg", "bubble", "cx_rel", "tb", "apex", "body", "y", "h", "text_left", "text_right",
+        "arrow_right", "ar_gap", "ar_h", "ar_gw", "ar_r", "n_cand", "reason"]
 
 _CROPS = ""
 _ORIG = ""
@@ -281,7 +398,9 @@ def score_one(p):
     if r["found"] and _CROPS:
         hsh = sum(map(ord, os.path.basename(p)))
         tag = ""
-        if r["gap_w"] >= CROP_GAP_W:
+        if r["v"] == 2:
+            tag = "SUSP"
+        elif r["gap_w"] >= CROP_GAP_W:
             tag = "HI"
         elif hsh % 400 == 0:
             tag = "SAMPLE"
@@ -320,6 +439,22 @@ def report(rows, a, n_pages, whys):
         print(f"  not measured  {v:8,}  {k}")
     if not ok:
         return
+    # 判的结果: 2 / 1 / 0, 和 111 交叉(111 第二条 gap/W < 0.0175 = 老造假工具)
+    old = lambda r: r.get("ar_gw") not in ("", None) and float(r["ar_gw"]) < 0.0175  # noqa: E731
+    vc = collections.Counter(int(r["v"]) for r in ok)
+    print(f"\n  verdict (measured pages):  2 Suspicious {vc[2]:,}   1 Ok {vc[1]:,}   0 CannotDetermine {vc[0]:,}")
+    for v in (2, 1, 0):
+        sel = [r for r in ok if int(r["v"]) == v]
+        print(f"    v={v}  pages {len(sel):8,}   of which 111 old-tool (> gap / W < 0.0175) {sum(1 for r in sel if old(r)):6,}")
+    zr = collections.Counter(re.sub(r"[\d.]+", "#", r["reason"]).split(", ")[-2 if "不判" in r["reason"] else -1]
+                             for r in ok if int(r["v"]) == 0)
+    for k, n in zr.most_common(8):
+        print(f"    v=0 reason  {n:6,}  {k}")
+    sus = sorted([r for r in ok if int(r["v"]) == 2], key=lambda r: -float(r["gap_w"]))
+    print(f"\n  ALL v=2 ({len(sus)}): gap_w, dac_nh, dac_w, gap px, notch_h, 111 gap/W, OLD111, size, file")
+    for r in sus:
+        print(f"    {float(r['gap_w']):.4f}  {float(r['dac_nh']):.3f}  {float(r['dac_w']):.4f}  {float(r['gap']):6.2f}  "
+              f"{float(r['notch_h']):5.1f}  {r['ar_gw']}  {'OLD111' if old(r) else 'normal'}  {r['W']}x{r['H']}  {os.path.basename(r['path'])}")
     # 和 111(请选择 和 > 横着的间距)对一下: 111 第二条 gap/W < 0.0175 是老造假工具
     print("\n  cross with 111 (> arrow gap / W < 0.0175 = old fake tool):  notch gap_w band -> pages, of which 111 < 0.0175")
     for lo, hi in ((0, 0.0090), (0.0090, 0.0100), (0.0100, 0.0110), (0.0110, 0.0120), (0.0120, 1)):
@@ -359,21 +494,22 @@ def report(rows, a, n_pages, whys):
     for d in sorted(days):
         x = np.array(days[d])
         print(f"    {d}  {len(x):>7,}  {int((x >= 0.01).sum()):>5}  {int((x >= 0.011).sum()):>5}")
-    top = sorted(ok, key=lambda r: -float(r["gap_w"]))
-    print("\n  top 80 by gap_w (gap_w, gap px, gap/notch, notch_h px, body_w, 111 gap/W, 111 R, size, file):")
-    for r in top[:80]:
-        print(f"    {float(r['gap_w']):.4f}  {float(r['gap']):6.2f}  {r['gap_nh']}  {float(r['notch_h']):5.1f}  {r['body_w']}  "
-              f"{r['ar_gw']}  {r['ar_r']}  {r['W']}x{r['H']}  {os.path.basename(r['path'])}")
+    # 111 正常、但字底到尖角大的(换字体的真图多在这里): 三条里过了几条
+    nb = [r for r in ok if not old(r) and float(r["gap_w"]) >= 0.0105]
+    print(f"\n  111 normal and gap_w >= 0.0105: {len(nb):,}   of which dac_nh >= {DAC_NH_MIN}: "
+          f"{sum(1 for r in nb if float(r['dac_nh']) >= DAC_NH_MIN):,}   dac_w >= {DAC_W_MIN}: "
+          f"{sum(1 for r in nb if float(r['dac_w']) >= DAC_W_MIN):,}   v=2: {sum(1 for r in nb if int(r['v']) == 2):,}")
     if a.originals:
         os.makedirs(a.originals, exist_ok=True)
         n = 0
-        for i, r in enumerate([r for r in top if float(r["gap_w"]) >= ORIG_GAP_W][:a.max_originals], 1):
+        for i, r in enumerate(sus[:a.max_originals], 1):
+            tag = "OLD111" if old(r) else "NEW"
             try:
-                shutil.copy2(r["path"], os.path.join(a.originals, f"{i:03d}_{float(r['gap_w']):.4f}_" + os.path.basename(r["path"])))
+                shutil.copy2(r["path"], os.path.join(a.originals, f"{tag}_{i:03d}_{float(r['gap_w']):.4f}_" + os.path.basename(r["path"])))
                 n += 1
             except OSError:
                 pass
-        print(f"\n  originals copied {n} (gap_w >= {ORIG_GAP_W}, largest first, at most {a.max_originals}) -> {a.originals}")
+        print(f"\n  originals copied {n} (all v=2, largest gap_w first, at most {a.max_originals}) -> {a.originals}")
 
 
 def scan(a):
@@ -381,11 +517,21 @@ def scan(a):
     n_all = len(paths)
     if a.since:
         paths = [p for p in paths if (UPLOAD_DAY.search(os.path.basename(p)) or [None, ""])[1] >= a.since]
+    n_ex = 0
+    if a.exclude_csv:
+        # 上次普查看过的不再看(这次是没用来定门槛的新图)
+        with open(a.exclude_csv, encoding="utf-8-sig", newline="") as fi:
+            seen = {os.path.normcase(os.path.abspath(row["path"])) for row in csv.DictReader(fi) if row.get("path")}
+        before = len(paths)
+        paths = [p for p in paths if os.path.normcase(os.path.abspath(p)) not in seen]
+        n_ex = before - len(paths)
+        print(f"excluded (already in {a.exclude_csv}): {n_ex:,} of {len(seen):,} listed", flush=True)
     rng = random.Random(a.seed)
     rng.shuffle(paths)
     if a.sample:
         paths = paths[:a.sample]
-    print(f"images found {n_all:,}, since {a.since or '-'}: {len(paths):,} to check (random order, seed {a.seed})", flush=True)
+    print(f"images found {n_all:,}, since {a.since or '-'}, excluded {n_ex:,}: {len(paths):,} to check (random order, seed {a.seed})",
+          flush=True)
     from multiprocessing import Pool
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     if a.crops:
@@ -409,14 +555,15 @@ def scan(a):
                 n += 1
                 if r.get("found") == 1:
                     # 内存里只留量到的页(服务器 90 万张, 全留太占内存)
-                    rows.append({k: r.get(k) for k in ("path", "W", "H", "ios", "found", "gap_w", "gap", "gap_nh", "gap_h",
-                                                       "body_w", "nh_w", "notch_h", "slope", "ar_gw", "ar_r")})
-                    hi += r["gap_w"] >= 0.011
+                    rows.append({k: r.get(k) for k in ("path", "W", "H", "ios", "found", "v", "gap_w", "dac_nh", "dac_w", "gap",
+                                                       "gap_nh", "gap_h", "body_w", "nh_w", "notch_h", "slope", "ar_gw", "ar_r",
+                                                       "reason")})
+                    hi += r["v"] == 2
                 else:
                     whys[r.get("why") or "?"] += 1
             fo.flush()
             el = time.time() - t0
-            print(f"{n:,} / {len(paths):,}  {n / max(el, 1e-9):.1f} pages/s  measured {len(rows):,}  gap_w>=0.011 {hi:,}", flush=True)
+            print(f"{n:,} / {len(paths):,}  {n / max(el, 1e-9):.1f} pages/s  measured {len(rows):,}  v=2 {hi:,}", flush=True)
     print(f"\npages {n:,}" + ("  STOPPED BY --max-minutes" if stopped else ""))
     report(rows, a, n, whys)
     print(f"NOTCH_SCAN_DONE pages={n} minutes={(time.time() - t0) / 60:.1f}")
@@ -436,6 +583,7 @@ def main():
     ap.add_argument("--crops", default="")
     ap.add_argument("--originals", default="")
     ap.add_argument("--max-originals", type=int, default=150)
+    ap.add_argument("--exclude-csv", default="", help="上次普查的 notch.csv: 里面有的图不再看")
     a = ap.parse_args()
     if a.scan:
         if not a.out:
@@ -449,10 +597,10 @@ def main():
             continue
         r = measure_img(bgr, p)
         if r["found"]:
-            print(f"{os.path.basename(p)}  {r['W']}x{r['H']}  gap {r['gap']:.2f} px  gap/W {r['gap_w']:.4f}  gap/尖角高 {r['gap_nh']}  "
-                  f"尖角高 {r['notch_h']:.1f}  斜率 {r['slope']}  气泡顶/W {r['body_w']}  111 gap/W {r['ar_gw']}")
+            print(f"{os.path.basename(p)}  {r['W']}x{r['H']}  v={r['v']} {r['verdict']}  gap/W {r['gap_w']:.4f}  dac_nh {r['dac_nh']}  "
+                  f"dac_w {r['dac_w']}  尖角高 {r['notch_h']:.1f}  111 gap/W {r['ar_gw']}  | {r['reason']}")
         else:
-            print(f"{os.path.basename(p)}  {r['W']}x{r['H']}  没量: {r['why']}")
+            print(f"{os.path.basename(p)}  {r['W']}x{r['H']}  v=0  没量: {r['why']}")
 
 
 if __name__ == "__main__":

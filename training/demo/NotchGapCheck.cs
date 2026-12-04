@@ -1,0 +1,594 @@
+#nullable enable
+
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using OpenCvSharp;
+
+namespace Ssp
+{
+    public enum NotchGapVerdict
+    {
+        CannotDetermine = 0,   // 判不了(没有 为您推荐 气泡、图被缩小过、差在测量误差以内、拼音页), 走正常流程
+        Ok = 1,                // 真图
+        Suspicious = 2,        // 假图: 为您推荐 气泡的小尖角离 请选择 太远(气泡整个往下挪了)
+    }
+
+    public sealed class NotchGapResult
+    {
+        public NotchGapVerdict Verdict;
+        public bool Measured;            // 量到了 标签 那一行下面的气泡和尖角, 下面几项才有意义
+        public double Gap;               // 请选择 字底到尖角顶, 像素(亚像素)
+        public double GapToWidth;        // Gap / 页面宽
+        public double ArrowToApex;       // > 箭头中心到尖角顶, 像素
+        public double ArrowToApexPerNotch;   // ArrowToApex / 尖角高
+        public double ArrowToApexToWidth;    // ArrowToApex / 页面宽
+        public double NotchHeight;       // 尖角高(尖角顶到气泡顶), 像素
+        public double Apex;              // 尖角顶的 y(连续坐标: 第 y 行占 [y, y+1))
+        public double BubbleTop;         // 气泡顶的 y
+        public double ArrowCentre;       // > 箭头中心的 y
+        public int TextBottom;           // 请选择 墨迹最后一行
+        public double Slope;             // 尖角每行加宽多少像素(45 度 = 2)
+        public double Residual;          // 直线拟合最大残差
+        public double Background;        // 字下面的底色
+        public double BubbleGray;        // 气泡的颜色
+        public int RowY, RowHeight, TextLeft, TextRight, ArrowRight;
+        public int Candidates;           // 量到的行数(一般 1)
+        public bool PinyinChecked;       // 跑过拼音检查(只在要判可疑时才跑)
+        public bool Pinyin;
+        public string Reason = "";
+    }
+
+    /// <summary>
+    /// 账单详情页 账单管理 里 "标签  请选择 &gt;" 下面 "为您推荐" 浅灰气泡顶上朝上的小尖角, 离 请选择 多远
+    /// (经理 2026-12-04: 进财那批新假图, "真图箭头是很靠近上面的字, 假图与上面的字有距离")。
+    /// 这批假图 111(ArrowGapCheck, 请选择 和 &gt; 横着的间距)已经改对了, 只剩这里: 尖角一样大, 整个气泡往下挪了 6~7 像素(1200 宽)。
+    ///
+    /// 量两样, 单位都按页面宽和尖角高:
+    ///   1. 字底到尖角顶: 请选择 墨迹最后一行的下边 到 尖角顶。
+    ///   2. 箭头中心到尖角顶: 右边 &gt; 箭头(图标)按墨迹深浅加权的行中心 到 尖角顶。
+    /// ★ 只量第 1 条会误判: 真图换了字体(毛笔字、手写体、粗体、小字号), 请选择 的墨迹底跟着变高,
+    ///   服务器 12-04 普查里 111 正常、第 1 条又大的, 多数是这种真图(比如 1264x2800 有 10 张 15 像素)。
+    ///   箭头是图标, 换字体不变, 所以加第 2 条: 换字体只动第 1 条; 字放大时第 1 条变小、第 2 条变大;
+    ///   只有气泡整个往下挪(造假)两条一起变大。
+    /// ★ 第 2 条按尖角高和按页面宽都要大: 有张真图字号调小, 尖角也跟着小了(箭头没变), 按尖角高算过线, 按页面宽算正常。
+    ///
+    /// 判可疑 = 三条同时过线(再量短一点也还过线):
+    ///   (字底到尖角 - 1 像素) / 页面宽 &gt;= 0.0105
+    ///   (箭头中心到尖角 - 0.5 像素) / 尖角高 &gt;= 0.74
+    ///   (箭头中心到尖角 - 0.5 像素) / 页面宽 &gt;= 0.0235
+    ///
+    /// 服务器 2026-12-04 普查(11-04~11-20 白图随机 425,984 张, 量到 122,756 张):
+    ///   随机真图: 字底到尖角最大 0.0093 W; 箭头中心到尖角最大 0.724 个尖角高、0.0243 W。
+    ///   判可疑 101 张: 99 张是 111 已经抓到的老造假工具图, 2 张 111 正常的(851x1848、864x2016, 只出现一次的怪尺寸, 缩放糊过)。
+    ///   经理 12-03 的进财假图(1200x2608): 0.0124 W / 0.79 个尖角高 / 0.0252 W; 它的 JPEG 95~40、缩 0.75 / 0.6 / 0.5、
+    ///   TG 转发的 6 张(589 宽)全部判可疑。苹果真图和它的压缩缩放变体全部正常。
+    ///
+    /// 判不了(CannotDetermine)的几种, 都是宁可不判也不误判:
+    ///   不是手机竖屏图; 没有 标签 那一行的气泡(选过标签的页面没有气泡, 占大多数);
+    ///   尖角高 &lt; MinNotchHeight(图被缩小过); 尖角高 / 页面宽不在 0.026~0.040(不像这个气泡);
+    ///   三条都过线但差在测量误差以内; 拼音页(用 PinyinCheck 判, 只在要判可疑时才跑)。
+    ///
+    /// 和 training/notch_scan.py 逐步对应, 改一边要同步改另一边。为了逐位一样, 灰度用 double, 3x3 模糊自己算,
+    /// 直线拟合顺序求和, 去残差最大的 20% 用稳定排序。
+    /// 只读入参, 无静态可变状态, 可多线程调用。从文件读图请用 ImreadModes.Color。
+    /// </summary>
+    public static class NotchGapCheck
+    {
+        /// <summary>(字底到尖角 - GapFirm) / 页面宽 &gt;= 它。</summary>
+        public const double GapWidthMin = 0.0105;
+        /// <summary>(箭头中心到尖角 - ArrowFirm) / 尖角高 &gt;= 它。</summary>
+        public const double ArrowNotchMin = 0.74;
+        /// <summary>(箭头中心到尖角 - ArrowFirm) / 页面宽 &gt;= 它。</summary>
+        public const double ArrowWidthMin = 0.0235;
+        /// <summary>再量短这么多像素也还过线才算。</summary>
+        public const double GapFirm = 1.0, ArrowFirm = 0.5;
+        /// <summary>尖角高小于这个像素数不判: 图被缩小过。</summary>
+        public const double MinNotchHeight = 14;
+        /// <summary>尖角高 / 页面宽 要在这个范围, 不然不像 为您推荐 气泡。</summary>
+        public const double NotchWidthLo = 0.026, NotchWidthHi = 0.040;
+
+        const int InkGray = 215, InkSat = 60;       // 字和箭头(含灰字): 灰度 &lt; 215 且饱和度 &lt; 60
+        const int DarkGray = 110;                   // 左边黑字标签: 灰度 &lt; 110 且饱和度 &lt; 60
+        const double ArrowInk = 12;                 // 算箭头中心时, 比底色暗这么多以上的才算墨迹
+
+        /// <param name="image">8 位彩色图, 3 / 4 通道(BGR / BGRA)。传进来的 Mat 不会被修改, 也不会被释放。</param>
+        public static NotchGapResult Check(Mat image)
+        {
+            if (image == null) throw new ArgumentNullException(nameof(image));
+            var res = new NotchGapResult { Verdict = NotchGapVerdict.CannotDetermine };
+            if (image.Empty()) { res.Reason = "图为空"; return res; }
+            if (image.Depth() != MatType.CV_8U) throw new ArgumentException("只支持 8 位图");
+            int cn = image.Channels();
+            if (cn == 1) { res.Reason = "单通道图, 要靠颜色分灰字, 不判"; return res; }
+            if (cn != 3 && cn != 4) throw new ArgumentException($"不支持 {cn} 通道");
+            if (image.Width < 500 || image.Height < 1.5 * image.Width) { res.Reason = "不是手机竖屏图"; return res; }
+
+            if (cn == 3) return Run(image, res);
+            using var bgr = new Mat();
+            Cv2.CvtColor(image, bgr, ColorConversionCodes.BGRA2BGR);
+            return Run(bgr, res);
+        }
+
+        struct Row
+        {
+            public int Y, H, TextLeft, TextRight, ArrowLeft, ArrowW, ArrowH, Gap, TextGray;
+        }
+
+        sealed class Meas
+        {
+            public int Y, H, TextLeft, TextRight, ArrowRight, Tb;
+            public double Apex, Body, Gap, NotchH, Slope, Resid, Bg, Bl, Ac, DAc;
+        }
+
+        static string F(double v, string fmt) => v.ToString(fmt, CultureInfo.InvariantCulture);
+
+        static NotchGapResult Run(Mat bgr, NotchGapResult res)
+        {
+            int W = bgr.Width, H = bgr.Height;
+            using var grayM = new Mat();
+            using var hsv = new Mat();
+            Cv2.CvtColor(bgr, grayM, ColorConversionCodes.BGR2GRAY);
+            Cv2.CvtColor(bgr, hsv, ColorConversionCodes.BGR2HSV);
+            using var satM = new Mat();
+            Cv2.ExtractChannel(hsv, satM, 1);
+            var g = new byte[W * H];
+            var s = new byte[W * H];
+            System.Runtime.InteropServices.Marshal.Copy(grayM.Data, g, 0, g.Length);   // CvtColor 的输出是连续的
+            System.Runtime.InteropServices.Marshal.Copy(satM.Data, s, 0, s.Length);
+
+            var rows = FindRows(g, s, W, H);
+            if (rows.Count == 0) { res.Reason = "没有 灰字 + > 的行"; return res; }
+
+            var got = new List<Meas>();
+            var whys = new List<string>();
+            foreach (var r in rows)
+            {
+                var m = BubbleBelow(g, r, W, H, out string why);
+                if (m != null) got.Add(m); else whys.Add(why);
+            }
+            if (got.Count == 0)
+            {
+                // 有气泡但没量成的原因优先报(比 "下面没有气泡" 有用)
+                var pri = whys.Where(w => w != "下面没有气泡" && w != "字下面不是白底" && w != "下面没有地方").ToList();
+                res.Reason = pri.Count > 0 ? pri[^1] : (whys.Count > 0 ? whys[^1] : "?");
+                return res;
+            }
+            // 好几行都量到了(很少): 拟合残差最小的那行; 一样的取先找到的
+            var best = got[0];
+            foreach (var x in got.Skip(1)) if (x.Resid < best.Resid) best = x;
+
+            res.Measured = true;
+            res.Candidates = got.Count;
+            res.RowY = best.Y; res.RowHeight = best.H; res.TextLeft = best.TextLeft; res.TextRight = best.TextRight;
+            res.ArrowRight = best.ArrowRight; res.TextBottom = best.Tb;
+            res.Apex = best.Apex; res.BubbleTop = best.Body; res.Gap = best.Gap; res.NotchHeight = best.NotchH;
+            res.Slope = best.Slope; res.Residual = best.Resid; res.Background = best.Bg; res.BubbleGray = best.Bl;
+            res.ArrowCentre = best.Ac; res.ArrowToApex = best.DAc;
+            res.GapToWidth = best.Gap / W;
+            res.ArrowToApexPerNotch = best.NotchH > 0 ? best.DAc / best.NotchH : 0;
+            res.ArrowToApexToWidth = best.DAc / W;
+
+            int v = Decide(best, W, out string reason);
+            if (v == 2)
+            {
+                // 拼音模式整个版面大一号, 没量过几张, 不判(和 111 一样只在要判可疑时才查)
+                res.PinyinChecked = true;
+                res.Pinyin = PinyinCheck.Check(bgr).Verdict == PinyinVerdict.HasPinyin;
+                if (res.Pinyin)
+                {
+                    int k = reason.IndexOf(": ", StringComparison.Ordinal);
+                    reason = (k >= 0 ? reason.Substring(k + 2) : reason) + ", 但是拼音页, 不判";
+                    v = 0;
+                }
+            }
+            res.Verdict = (NotchGapVerdict)v;
+            res.Reason = reason;
+            return res;
+        }
+
+        static int Decide(Meas m, int W, out string reason)
+        {
+            double gap = m.Gap, dac = m.DAc, nh = m.NotchH;
+            if (nh < MinNotchHeight) { reason = $"尖角只有 {F(nh, "0.0")} 像素高, 图被缩小过, 不判"; return 0; }
+            if (!(NotchWidthLo <= nh / W && nh / W <= NotchWidthHi))
+            {
+                reason = $"尖角高是页面宽的 {F(nh / W, "0.0000")}, 不像 为您推荐 气泡, 不判";
+                return 0;
+            }
+            string txt = $"字底到尖角 {F(gap, "0.0")} 像素 = 页面宽的 {F(gap / W, "0.0000")}, 箭头中心到尖角 {F(dac, "0.0")} 像素 = 尖角高的 "
+                         + $"{F(dac / nh, "0.00")} 倍 = 页面宽的 {F(dac / W, "0.0000")}";
+            bool firm = (gap - GapFirm) / W >= GapWidthMin && (dac - ArrowFirm) / nh >= ArrowNotchMin && (dac - ArrowFirm) / W >= ArrowWidthMin;
+            if (firm) { reason = "尖角离 请选择 太远(气泡整个往下挪了): " + txt; return 2; }
+            if (gap / W >= GapWidthMin && dac / nh >= ArrowNotchMin && dac / W >= ArrowWidthMin)
+            {
+                reason = txt + ", 三条都过线但差在测量误差以内, 不判";
+                return 0;
+            }
+            reason = "正常: " + txt;
+            return 1;
+        }
+
+        /// <summary>r 这一行下面有 为您推荐 气泡和尖角就返回量到的数, 没有返回 null(why = 原因)。和 notch_scan._bubble_below 一样。</summary>
+        static Meas? BubbleBelow(byte[] g, Row r, int W, int H, out string why)
+        {
+            why = "";
+            int h = r.H, y0 = r.Y;
+            int tbRun = y0 + h - 1;                       // 这一行墨迹(字和箭头)的最后一行
+            int xl = r.TextLeft, xr = r.TextRight;
+            int xa = r.ArrowLeft + r.ArrowW - 1;
+            int yEnd = Math.Min(H, tbRun + 1 + 3 * h);
+            if (yEnd - tbRun < h) { why = "下面没有地方"; return null; }
+            // 底色: 字下面紧挨着的两行
+            int c0 = Math.Max(0, xl - h), c1 = Math.Min(W, xa + 3);
+            var bgv = new List<double>();
+            for (int y = tbRun + 1; y < Math.Min(H, tbRun + 3); y++)
+                for (int x = c0; x < c1; x++) bgv.Add(g[y * W + x]);
+            double bg = Median(bgv);
+            if (bg < 235) { why = "字下面不是白底"; return null; }
+            // 气泡顶: 字左边 3h ~ 0.5h 那段列(尖角碰不到)
+            int bx0 = Math.Max(0, xl - 3 * h), bx1 = Math.Max(1, xl - h / 2);
+            if (bx1 - bx0 < h) { why = "字左边太窄"; return null; }
+            int nm = yEnd - (tbRun + 1);
+            var m = new double[nm];
+            for (int i = 0; i < nm; i++)
+            {
+                double sum = 0;
+                int y = tbRun + 1 + i;
+                for (int x = bx0; x < bx1; x++) sum += g[y * W + x];
+                m[i] = sum / (bx1 - bx0);
+            }
+            int k = -1;
+            for (int i = 0; i < nm - 3 && k < 0; i++)
+                if (m[i] < bg - 2.5 && m[i + 1] < bg - 2.5 && m[i + 2] < bg - 2.5 && m[i + 3] < bg - 2.5) k = i;
+            if (k < 0) { why = "下面没有气泡"; return null; }
+            var blv = new List<double>();
+            for (int i = k + 2; i < Math.Min(nm, k + 2 + Math.Max(3, h / 3)); i++) blv.Add(m[i]);
+            double bl = Median(blv);
+            double c = bg - bl;
+            if (!(3 <= c && c <= 25)) { why = $"气泡颜色不对(差 {F(c, "0.0")})"; return null; }
+            double mid = bg - c / 2;
+            // 亚像素气泡顶: 平均灰度穿过 mid 的位置(两行中心之间插值)
+            double cross;
+            if (k > 0 && m[k - 1] > mid && mid >= m[k])
+                cross = (k - 1) + (m[k - 1] - mid) / (m[k - 1] - m[k]);
+            else
+            {
+                int j = k;
+                while (j < nm - 1 && m[j] > mid) j++;
+                cross = j - 0.5;
+            }
+            double body = tbRun + 1 + cross + 0.5;
+            int last = tbRun + 1 + (int)Math.Floor(cross - 0.5);
+            int tx0 = Math.Max(0, xl - h), tx1 = Math.Min(W, xa + 3);
+            if (last - tbRun < 6) { why = "字和气泡之间太窄"; return null; }
+            int ya = Math.Max(0, tbRun - 1), yb = Math.Min(H, last + 2);      // 多拿上下各一行给模糊用
+            var blur = Blur3(g, W, ya, yb, tx0, tx1);
+            int off = tbRun + 1 - ya, n = last + 1 - (tbRun + 1), cw = tx1 - tx0;
+            var sm = new double[n][];
+            var dark = new bool[n][];
+            for (int i = 0; i < n; i++)
+            {
+                sm[i] = blur[off + i];
+                dark[i] = new bool[cw];
+                for (int x = 0; x < cw; x++) dark[i][x] = sm[i][x] < mid;
+            }
+            // 尖角中心: 最下面 4 行里最宽的那一段的中点(和 Python 的 max(元组) 一样: 宽, 再起点, 再终点)
+            int bw = -1, bs = -1, be = -1;
+            for (int i = n - 1; i > Math.Max(-1, n - 5); i--)
+                foreach (var (s0, e) in Runs(dark[i]))
+                {
+                    int ww = e - s0 + 1;
+                    if (ww > bw || (ww == bw && (s0 > bs || (s0 == bs && e > be)))) { bw = ww; bs = s0; be = e; }
+                }
+            if (bw < 0) { why = "气泡上面没有尖角"; return null; }
+            if (bw < 0.8 * h) { why = "气泡上面没有尖角"; return null; }
+            double cxi = (bs + be) / 2.0;
+
+            double Width(int i)
+            {
+                var row = sm[i];
+                foreach (var (s0, e) in Runs(dark[i]))
+                {
+                    if (s0 - 1 <= cxi && cxi <= e + 1)
+                    {
+                        double lft = s0 == 0 ? s0 : (s0 - 0.5) + (row[s0 - 1] - mid) / Math.Max(row[s0 - 1] - row[s0], 1e-6);
+                        double rgt = e == row.Length - 1 ? e + 1 : (e + 0.5) + (mid - row[e]) / Math.Max(row[e + 1] - row[e], 1e-6);
+                        return Math.Max(0.0, rgt - lft);
+                    }
+                }
+                return 0.0;
+            }
+
+            var wid = new double[n];
+            for (int i = 0; i < n; i++) wid[i] = Width(i);
+            double wmax = double.NegativeInfinity;
+            for (int i = Math.Max(0, n - 6); i < n; i++) wmax = Math.Max(wmax, wid[i]);
+            // 从底往上: 先跳过气泡边上最多 3 行窄的(尖角和气泡之间那一行白), 再跳过 > 90% 底宽的, 收 20%~90% 的连续行
+            int ii = n - 1, skip = 0;
+            while (ii >= 0 && wid[ii] < 0.2 * wmax && skip < 3) { ii--; skip++; }
+            while (ii >= 0 && wid[ii] > 0.9 * wmax) ii--;
+            var ys = new List<double>();
+            var ws = new List<double>();
+            while (ii >= 0 && wid[ii] >= 0.2 * wmax)
+            {
+                ys.Add(tbRun + 1 + ii + 0.5);              // 行中心
+                ws.Add(wid[ii]);
+                ii--;
+            }
+            if (ys.Count < 4) { why = "尖角太矮, 量不了"; return null; }
+            var (sl, a) = Fit(ys, ws);
+            // 去掉残差最大的 20% 再拟合一次; 残差一样的按先后(OrderBy 是稳定排序), 留下的按原来顺序求和
+            var res0 = new double[ys.Count];
+            for (int i = 0; i < ys.Count; i++) res0[i] = Math.Abs(ws[i] - (sl * ys[i] + a));
+            int nKeep = Math.Max(4, (4 * ys.Count + 4) / 5);
+            var keep = Enumerable.Range(0, ys.Count).OrderBy(t => res0[t]).Take(nKeep).OrderBy(t => t).ToList();
+            (sl, a) = Fit(keep.Select(t => ys[t]).ToList(), keep.Select(t => ws[t]).ToList());
+            if (!(1.4 <= sl && sl <= 2.8)) { why = $"不像 45 度尖角(每行加宽 {F(sl, "0.00")})"; return null; }
+            double resid = 0;
+            bool firstR = true;
+            foreach (var t in keep)
+            {
+                double d = Math.Abs(ws[t] - (sl * ys[t] + a));
+                if (firstR || d > resid) { resid = d; firstR = false; }
+            }
+            if (resid > Math.Max(2.0, 0.08 * wmax)) { why = $"尖角边不直(残差 {F(resid, "0.0")})"; return null; }
+            double apex = -a / sl;                          // 宽 = 0 的地方 = 尖角顶
+            double cx = tx0 + cxi + 0.5;
+            if (!(xl <= cx && cx <= xr)) { why = "尖角不在字下面"; return null; }
+            // 字底: 请选择 那几列里 比 (字灰 + bg)/2 还深的像素 >= 2 个的最后一行, 它的下边 = 字底
+            double tmid = (r.TextGray + bg) / 2;
+            int tb = -1;
+            for (int y = y0; y < Math.Min(H, tbRun + 4); y++)
+            {
+                int cnt = 0;
+                for (int x = xl; x <= xr; x++) if (g[y * W + x] < tmid) cnt++;
+                if (cnt >= 2) tb = y;
+            }
+            if (tb < 0) { why = "字底量不到"; return null; }
+            double gap = apex - (tb + 1);
+            double notchH = body - apex;
+            if (gap < -1) { why = "尖角顶在字底上面"; return null; }
+            // 第二个参照: > 箭头的中心(图标, 换字体不变)
+            double? ac = ArrowCentre(g, r, bg, W, H);
+            if (ac == null) { why = "箭头量不到"; return null; }
+            return new Meas
+            {
+                Y = y0, H = h, TextLeft = xl, TextRight = xr, ArrowRight = xa, Tb = tb, Apex = apex, Body = body, Gap = gap,
+                NotchH = notchH, Slope = sl, Resid = resid, Bg = bg, Bl = bl, Ac = ac.Value, DAc = apex - ac.Value,
+            };
+        }
+
+        /// <summary>
+        /// &gt; 箭头的中心(竖直方向, 连续坐标): 箭头框(行带上下各多 3 行)里, 比 bg 暗 ArrowInk 以上的像素按暗多少加权,
+        /// 行中心 y + 0.5 的平均。量不到返回 null。值都是 0.5 的倍数, 怎么加都没有舍入。
+        /// </summary>
+        static double? ArrowCentre(byte[] g, Row r, double bg, int W, int H)
+        {
+            int ya = Math.Max(0, r.Y - 3), yb = Math.Min(H, r.Y + r.H + 3);
+            double tot = 0, mom = 0;
+            for (int y = ya; y < yb; y++)
+            {
+                double srow = 0;
+                for (int x = r.ArrowLeft; x < Math.Min(W, r.ArrowLeft + r.ArrowW); x++)
+                {
+                    double w = bg - g[y * W + x];
+                    if (w >= ArrowInk) srow += w;
+                }
+                tot += srow;
+                mom += srow * (y - ya + 0.5);
+            }
+            if (tot <= 0) return null;
+            return ya + mom / tot;
+        }
+
+        /// <summary>3x3 高斯模糊([1 2 1] / 4 两个方向), 边上镜像不重复边上那个像素(= OpenCV 默认 BORDER_REFLECT_101)。
+        /// 区域是 [ya, yb) x [x0, x1), 只用区域里的像素。值都是整数 / 16, 没有舍入。</summary>
+        static double[][] Blur3(byte[] g, int W, int ya, int yb, int x0, int x1)
+        {
+            int rh = yb - ya, rw = x1 - x0;
+            int Rf(int i, int n) => n == 1 ? 0 : (i < 0 ? -i : (i >= n ? 2 * n - 2 - i : i));
+            var v = new double[rh][];
+            for (int i = 0; i < rh; i++)
+            {
+                v[i] = new double[rw];
+                int up = ya + Rf(i - 1, rh), dn = ya + Rf(i + 1, rh), me = ya + i;
+                for (int x = 0; x < rw; x++)
+                    v[i][x] = (g[up * W + x0 + x] + 2.0 * g[me * W + x0 + x]) + g[dn * W + x0 + x];
+            }
+            var o = new double[rh][];
+            for (int i = 0; i < rh; i++)
+            {
+                o[i] = new double[rw];
+                for (int x = 0; x < rw; x++)
+                    o[i][x] = ((v[i][Rf(x - 1, rw)] + 2.0 * v[i][x]) + v[i][Rf(x + 1, rw)]) / 16.0;
+            }
+            return o;
+        }
+
+        /// <summary>最小二乘直线 y = s * x + a, 顺序求和(和 Python 的 _fit 逐位一样)。</summary>
+        static (double s, double a) Fit(IList<double> xs, IList<double> ys)
+        {
+            int n = xs.Count;
+            double sx = 0, sy = 0, sxx = 0, sxy = 0;
+            for (int i = 0; i < n; i++)
+            {
+                double x = xs[i], y = ys[i];
+                sx += x; sy += y; sxx += x * x; sxy += x * y;
+            }
+            double den = n * sxx - sx * sx;
+            double s = (n * sxy - sx * sy) / den;
+            return (s, (sy - s * sx) / n);
+        }
+
+        /// <summary>所有"右对齐灰字 + 灰色 &gt; 箭头 + 左边有黑字标签"的行(和 ArrowGapCheck / arrow_scan.find_rows 一样, 多记几个位置)。</summary>
+        static List<Row> FindRows(byte[] g, byte[] s, int W, int H)
+        {
+            int x0 = (int)(0.45 * W);
+            int x1 = W - (int)(0.03 * W);
+            int rw = x1 - x0;
+            bool Ink(int y, int x) => g[y * W + x] < InkGray && s[y * W + x] < InkSat;
+            bool Dark(int y, int x) => g[y * W + x] < DarkGray && s[y * W + x] < InkSat;
+
+            var on = new bool[H];
+            for (int y = 0; y < H; y++)
+            {
+                int n = 0;
+                for (int x = x0; x < x1 && n < 2; x++) if (Ink(y, x)) n++;
+                on[y] = n >= 2;
+            }
+            var outRows = new List<Row>();
+            int lx0 = (int)(0.03 * W), lx1 = (int)(0.25 * W);
+            foreach (var (a, b) in Runs(on))
+            {
+                int h = b - a + 1;
+                if (h < 0.015 * W || h > 0.05 * W) continue;
+                var colAny = new bool[rw];
+                for (int x = 0; x < rw; x++)
+                    for (int y = a; y <= b; y++)
+                        if (Ink(y, x0 + x)) { colAny[x] = true; break; }
+                var cr = Runs(colAny);
+                if (cr.Count < 2) continue;
+                var (ca, cb) = cr[^1];
+                int cw = cb - ca + 1;
+                int top = -1, bot = -1;
+                for (int y = a; y <= b; y++)
+                    for (int x = ca; x <= cb; x++)
+                        if (Ink(y, x0 + x)) { if (top < 0) top = y; bot = y; break; }
+                int ch = bot - top + 1;
+                int margin = W - (x0 + cb) - 1;
+                if (!(2 <= cw && cw <= 0.75 * ch && ch >= 0.4 * h && 0.03 * W <= margin && margin <= 0.14 * W)) continue;
+                if (!IsChevron(Ink, a, b, x0 + ca, x0 + cb)) continue;
+
+                var rowMins = new List<double>();
+                for (int y = a; y <= b; y++)
+                {
+                    int m = 256;
+                    for (int x = ca; x <= cb; x++)
+                        if (Ink(y, x0 + x) && g[y * W + x0 + x] < m) m = g[y * W + x0 + x];
+                    if (m < 256) rowMins.Add(m);
+                }
+                int arrowGray = (int)Median(rowMins);
+                if (arrowGray < 100) continue;                 // 黑箭头: 蓝底胶囊里的那种, 不是账单管理的行
+
+                var (ta, tb) = cr[^2];
+                var hist = new int[256];
+                int cnt = 0;
+                for (int y = a; y <= b; y++)
+                    for (int x = 0; x <= tb; x++)
+                        if (Ink(y, x0 + x)) { hist[g[y * W + x0 + x]]++; cnt++; }
+                int textGray = MedianFloor(hist, cnt);
+                if (textGray < 115 || textGray > 205) continue;  // 取值是灰字
+
+                bool label = false;
+                for (int y = a; y <= b && !label; y++)
+                    for (int x = lx0; x < lx1; x++)
+                        if (Dark(y, x)) { label = true; break; }
+                if (!label) continue;                            // 左边要有黑字标签
+
+                int j = cr.Count - 2;
+                while (j > 0 && cr[j].a - cr[j - 1].b - 1 < h) j--;
+                int tl = x0 + cr[j].a;
+                bool inkLeft = false;
+                for (int y = a; y <= b && !inkLeft; y++)
+                    for (int x = Math.Max(0, tl - (int)(1.5 * h)); x < tl; x++)
+                        if (Ink(y, x)) { inkLeft = true; break; }
+                if (inkLeft) continue;
+
+                outRows.Add(new Row
+                {
+                    Y = a, H = h, TextLeft = tl, TextRight = x0 + tb, ArrowLeft = x0 + ca, ArrowW = cw, ArrowH = ch,
+                    Gap = ca - tb - 1, TextGray = textGray,
+                });
+            }
+            return outRows;
+        }
+
+        static bool IsChevron(Func<int, int, bool> ink, int a, int b, int xa, int xb)
+        {
+            int w = xb - xa + 1;
+            int top = -1, bot = -1;
+            for (int y = a; y <= b; y++)
+                for (int x = xa; x <= xb; x++)
+                    if (ink(y, x)) { if (top < 0) top = y; bot = y; break; }
+            if (top < 0) return false;
+            int h = bot - top + 1;
+            int rowsWithInk = 0;
+            for (int y = top; y <= bot; y++)
+                for (int x = xa; x <= xb; x++)
+                    if (ink(y, x)) { rowsWithInk++; break; }
+            if (rowsWithInk < 6) return false;
+
+            var cx = new double?[h];
+            var line = new bool[w];
+            for (int y = top; y <= bot; y++)
+            {
+                for (int x = 0; x < w; x++) line[x] = ink(y, xa + x);
+                var segs = Runs(line);
+                if (segs.Count != 1)
+                {
+                    if (segs.Count > 1) return false;
+                    cx[y - top] = null;
+                    continue;
+                }
+                var (sa, sb) = segs[0];
+                if (sb - sa + 1 > 0.7 * w && !(h * 0.35 <= y - top && y - top <= h * 0.65)) return false;
+                cx[y - top] = (sa + sb) / 2.0;
+            }
+            int q = Math.Max(1, h / 5);
+            double? Mean(int lo, int hi)
+            {
+                lo = Math.Max(0, lo); hi = Math.Min(h, hi);
+                double sum = 0; int n = 0;
+                for (int i = lo; i < hi; i++) if (cx[i].HasValue) { sum += cx[i]!.Value; n++; }
+                return n > 0 ? sum / n : null;
+            }
+            var t = Mean(0, q);
+            var m = Mean(h / 2 - q / 2, h / 2 + q / 2 + 1);
+            var btm = Mean(h - q, h);
+            return t.HasValue && m.HasValue && btm.HasValue && m.Value - t.Value >= 0.25 * w && m.Value - btm.Value >= 0.25 * w;
+        }
+
+        static List<(int a, int b)> Runs(bool[] on)
+        {
+            var segs = new List<(int, int)>();
+            int i = 0, n = on.Length;
+            while (i < n)
+            {
+                if (on[i])
+                {
+                    int a = i;
+                    while (i < n && on[i]) i++;
+                    segs.Add((a, i - 1));
+                }
+                i++;
+            }
+            return segs;
+        }
+
+        /// <summary>和 numpy 的 median 一样: 偶数个取中间两个的平均。</summary>
+        static double Median(IEnumerable<double> values)
+        {
+            var v = values.OrderBy(t => t).ToArray();
+            int n = v.Length;
+            if (n == 0) return double.NaN;
+            return n % 2 == 1 ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) / 2.0;
+        }
+
+        /// <summary>和 int(np.median(x)) 一样: 偶数个取中间两个的平均再往下取整。</summary>
+        static int MedianFloor(int[] hist, int count)
+        {
+            if (count == 0) return 0;
+            int k1 = (count - 1) / 2, k2 = count / 2;
+            int a = -1, b = -1, cum = 0;
+            for (int v = 0; v < 256; v++)
+            {
+                cum += hist[v];
+                if (a < 0 && cum > k1) a = v;
+                if (b < 0 && cum > k2) { b = v; break; }
+            }
+            return (int)((a + b) / 2.0);
+        }
+    }
+}
