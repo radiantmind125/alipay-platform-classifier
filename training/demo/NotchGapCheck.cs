@@ -68,7 +68,14 @@ namespace Ssp
     /// 判不了(CannotDetermine)的几种, 都是宁可不判也不误判:
     ///   不是手机竖屏图; 没有 标签 那一行的气泡(选过标签的页面没有气泡, 占大多数);
     ///   尖角高 &lt; MinNotchHeight(图被缩小过); 尖角高 / 页面宽不在 0.026~0.040(不像这个气泡);
-    ///   三条都过线但差在测量误差以内; 拼音页(用 PinyinCheck 判, 只在要判可疑时才跑)。
+    ///   三条都过线但差在测量误差以内; 拼音页(用 PinyinCheck 判, 只在要判可疑时才跑);
+    ///   尖角形状变了(形状守卫, 见下)。
+    ///
+    /// 形状守卫(2026-12-05 复测后加的): 尖角和气泡只差 7~9 个灰度, 图被狠压缩再放大(缩小 0.4 + JPEG 50 + 放大 2.5 这种)
+    ///   会把最淡的尖角顶吃掉, 量出来的尖角顶偏低, 两个参照一起假变大, 真图也可能三条全过线。这种图尖角形状都歪了
+    ///   (每行加宽 &gt;= 2.046), 而假图是把气泡原样往下挪, 形状还是支付宝画的那个(2.00, 压缩缩放后 1.94~2.01)。
+    ///   所以要判可疑时 每行加宽要在 SlopeLo~SlopeHi 且 残差 &lt;= ShapeResidMax, 不然判不了。
+    ///   复测(另一半没看过的白图 469,949 张, 量到 135,727 张): 判可疑 122 张, 全是 111 已经抓到的老造假工具图。
     ///
     /// 和 training/notch_scan.py 逐步对应, 改一边要同步改另一边。为了逐位一样, 灰度用 double, 3x3 模糊自己算,
     /// 直线拟合顺序求和, 去残差最大的 20% 用稳定排序。
@@ -88,6 +95,10 @@ namespace Ssp
         public const double MinNotchHeight = 14;
         /// <summary>尖角高 / 页面宽 要在这个范围, 不然不像 为您推荐 气泡。</summary>
         public const double NotchWidthLo = 0.026, NotchWidthHi = 0.040;
+        /// <summary>形状守卫: 要判可疑时尖角每行加宽要在这个范围(支付宝画的是 2.000; 假图压缩缩放后 1.94~2.01)。</summary>
+        public const double SlopeLo = 1.93, SlopeHi = 2.03;
+        /// <summary>形状守卫: 要判可疑时尖角边直线拟合的最大残差不能超过它(假图压到 JPEG 40 也 &lt;= 1.2)。</summary>
+        public const double ShapeResidMax = 1.5;
 
         const int InkGray = 215, InkSat = 60;       // 字和箭头(含灰字): 灰度 &lt; 215 且饱和度 &lt; 60
         const int DarkGray = 110;                   // 左边黑字标签: 灰度 &lt; 110 且饱和度 &lt; 60
@@ -200,7 +211,18 @@ namespace Ssp
             string txt = $"字底到尖角 {F(gap, "0.0")} 像素 = 页面宽的 {F(gap / W, "0.0000")}, 箭头中心到尖角 {F(dac, "0.0")} 像素 = 尖角高的 "
                          + $"{F(dac / nh, "0.00")} 倍 = 页面宽的 {F(dac / W, "0.0000")}";
             bool firm = (gap - GapFirm) / W >= GapWidthMin && (dac - ArrowFirm) / nh >= ArrowNotchMin && (dac - ArrowFirm) / W >= ArrowWidthMin;
-            if (firm) { reason = "尖角离 请选择 太远(气泡整个往下挪了): " + txt; return 2; }
+            if (firm)
+            {
+                // 形状守卫: 尖角形状不是支付宝画的那个(每行加宽 2.00、边直), 说明图被狠压缩再放大过,
+                // 尖角最淡的顶被吃掉, 量出来的尖角顶偏低, 三条会一起假变大 -> 不判
+                if (!(SlopeLo <= m.Slope && m.Slope <= SlopeHi) || m.Resid > ShapeResidMax)
+                {
+                    reason = txt + $", 但是尖角形状变了(每行加宽 {F(m.Slope, "0.00")}, 残差 {F(m.Resid, "0.0")}), 图被压缩放大过, 量不准, 不判";
+                    return 0;
+                }
+                reason = "尖角离 请选择 太远(气泡整个往下挪了): " + txt;
+                return 2;
+            }
             if (gap / W >= GapWidthMin && dac / nh >= ArrowNotchMin && dac / W >= ArrowWidthMin)
             {
                 reason = txt + ", 三条都过线但差在测量误差以内, 不判";
