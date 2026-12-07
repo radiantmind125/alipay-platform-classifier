@@ -98,9 +98,10 @@ namespace Ssp.BlurTest
             if (outCsv != null)
             {
                 using var o = new StreamWriter(outCsv, false, new UTF8Encoding(true));
-                o.WriteLine("path,W,H,kind,verdict,edges,width,crisp,reason");
+                o.WriteLine("path,W,H,kind,iphone,verdict,by_width,by_crisp,edges,width,crisp,reason");
                 foreach (var (path, w, h, r) in all)
-                    o.WriteLine(string.Join(",", Csv(path), w, h, (int)r.Kind, (int)r.Verdict, r.Edges,
+                    o.WriteLine(string.Join(",", Csv(path), w, h, (int)r.Kind, r.IsIPhoneSize ? 1 : 0, (int)r.Verdict,
+                        r.ByWidth ? 1 : 0, r.ByCrisp ? 1 : 0, r.Edges,
                         r.Measured ? r.EdgeWidth.ToString("R", ci) : "", r.Measured ? r.CrispFraction.ToString("R", ci) : "",
                         Csv(r.Reason)));
                 Console.WriteLine($"csv -> {outCsv}");

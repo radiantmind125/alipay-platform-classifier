@@ -17,6 +17,20 @@ r"""凭证模糊检查 —— BlurCheck.cs 的 Python 参考实现 + 服务器�
     转账凭证图  VOUCHER_BLUR_MIN 3.1(支付宝生成的分享图, 本来就虚, 用 2.4 会把它们全判模糊)
     照片尺寸    BLUR_MIN 2.4(只做标记, 经理要不要照片单独处理自己定)
 
+v3(2026-12-07, 经理 1210: 模糊的又一张, 后台和 v2 都没判出来): 苹果原尺寸截图再加一条
+-------------------------------------------------------------------------------------
+    图的宽高正好是 iPhone 原生截图尺寸(IPHONE_SIZES)时, 硬边(E <= 1.5)占比 <= IPHONE_CRISP_MAX_PCT 15% 也判模糊。
+    苹果截图是按屏幕像素直接画的, 硬边占一半左右; 整页被放大过一遍(假图工具先画小图再放大到苹果尺寸)硬边几乎没有。
+    1210 这张 1290x2796: 强边宽中位数 2.16 < 2.4, v2 判清楚; 硬边只占 9.4%。
+    实测:
+      这一类假图 4 张(全是 1290x2796: 11-16 900 元 2.5%、11-30 噪点那张 6.7%、1210 9.4%、11-30 噪点普查改过的一张 0.2%),
+        JPEG 95 / 85 / 75 / 60 / 40 重存最高 9.7%, 全判模糊;
+      本机真图 203 张苹果尺寸(原图最低 41%), JPEG 40 重存最低 28%, 0 张判;
+      服务器 11 月 1~4 日 苹果尺寸 28,514 张(PNG 28,392 + JPEG 122): <= 15% 的 3 张, 其中 1 张 v2 本来就判(宽 2.53),
+        新多判 2 张(1284x2778, 0.148 / 0.030), 万分之 0.7。
+    只看比例不看宽: 宽对 JPEG 敏感(真图 JPEG 40 重存 203 张里 11 张 >= 2.0), 比例不敏感。
+    尺寸不对(缩小过、裁过、安卓)这条不管, 还是只按宽判; 安卓 1260x2800 等真图本来就软, 不能用这条。
+
 服务器实测(2026-11-16, 11 月真图白图 / 蓝图各随机 3 万张, 量到 29,939 / 29,932 张)
 -------------------------------------------------------------------------------
     截图        白 中位 1.41 / 99% 1.94, >= 2.4 的 30 张(0.10%); 蓝 中位 1.40 / 99% 1.65, 10 张(0.03%)
@@ -64,6 +78,14 @@ MIN_STEP = 12           # 局部最大的那一步至少这么大(太小的不�
 MIN_EDGES = 200         # 干净的强边少于这么多条判不了
 BLUR_MIN = 2.4          # 截图 / 照片: 中位边宽 >= 这个判模糊
 VOUCHER_BLUR_MIN = 3.1  # 支付宝生成的转账凭证图: 本身就虚(服务器真图 2.4~2.9, JPEG 40 重存最高 2.98), 单独用这个门槛
+CRISP_E = 1.5           # E <= 这个算硬边
+IPHONE_CRISP_MAX_PCT = 15   # v3: 苹果原尺寸截图硬边占比 <= 15% 判模糊(真图服务器 2.8 万张里只有 3 张, 假图最高 9.7%)
+
+# iPhone 原生截图尺寸(竖屏), 和 AmountNoiseCheck / AmountYCheck / YenCheck 的表一样
+IPHONE_SIZES = {
+    (640, 1136), (750, 1334), (1242, 2208), (828, 1792), (1125, 2436), (1242, 2688), (1170, 2532),
+    (1284, 2778), (1179, 2556), (1290, 2796), (1206, 2622), (1320, 2868), (1260, 2736),
+}
 
 KIND_SCREEN, KIND_VOUCHER, KIND_PHOTO = 0, 1, 2
 KIND_NAMES = {KIND_SCREEN: "截图", KIND_VOUCHER: "转账凭证图", KIND_PHOTO: "照片尺寸"}
@@ -124,16 +146,23 @@ def _median(v):
 def check_gray(gray):
     """gray 是原图(不要先缩放)转的灰度。
     返回 dict: v (0 判不了 / 1 清楚 / 2 模糊), edges, width(中位边宽), crisp(E <= 1.5 的比例),
-    kind(page_kind), min(这一类用的门槛)"""
+    kind(page_kind), min(这一类用的门槛), iphone(尺寸正好是 iPhone 原生截图),
+    by_width / by_crisp(哪条判的模糊: 宽 >= 门槛 / 苹果原尺寸硬边占比 <= 15%)"""
     H, W = gray.shape[:2]
     kind = page_kind(W, H)
     t = VOUCHER_BLUR_MIN if kind == KIND_VOUCHER else BLUR_MIN
+    iphone = (W, H) in IPHONE_SIZES
     e = edge_widths(gray)
     n = int(e.size)
     if n < MIN_EDGES:
-        return {"v": 0, "edges": n, "width": None, "crisp": None, "kind": kind, "min": t}
+        return {"v": 0, "edges": n, "width": None, "crisp": None, "kind": kind, "min": t, "iphone": iphone,
+                "by_width": False, "by_crisp": False}
     w = _median(e)
-    return {"v": 2 if w >= t else 1, "edges": n, "width": w, "crisp": float((e <= 1.5).mean()), "kind": kind, "min": t}
+    nc = int((e <= CRISP_E).sum())
+    by_width = w >= t
+    by_crisp = iphone and nc * 100 <= IPHONE_CRISP_MAX_PCT * n     # 整数比, 和 C# 逐位一样
+    return {"v": 2 if (by_width or by_crisp) else 1, "edges": n, "width": w, "crisp": nc / n, "kind": kind, "min": t,
+            "iphone": iphone, "by_width": by_width, "by_crisp": by_crisp}
 
 
 def read_gray(path):
@@ -147,7 +176,7 @@ def read_gray(path):
 
 # ---------------------------------------------------------------- 批量打分
 
-COLS = ["path", "err", "W", "H", "kind", "v", "edges", "width", "crisp", "sec"]
+COLS = ["path", "err", "W", "H", "kind", "iphone", "v", "by_width", "by_crisp", "edges", "width", "crisp", "sec"]
 
 
 def _init_worker():
@@ -162,7 +191,8 @@ def score_one(path):
         if g is None:
             return {"path": path, "err": "unreadable"}
         r = check_gray(g)
-        return {"path": path, "err": "", "W": g.shape[1], "H": g.shape[0], "kind": r["kind"], "v": r["v"], "edges": r["edges"],
+        return {"path": path, "err": "", "W": g.shape[1], "H": g.shape[0], "kind": r["kind"], "iphone": int(r["iphone"]),
+                "v": r["v"], "by_width": int(r["by_width"]), "by_crisp": int(r["by_crisp"]), "edges": r["edges"],
                 "width": "" if r["width"] is None else round(r["width"], 4),
                 "crisp": "" if r["crisp"] is None else round(r["crisp"], 4), "sec": round(time.time() - t0, 2)}
     except Exception as e:  # noqa: BLE001
@@ -214,6 +244,7 @@ def scan(a):
     vs = {0: 0, 1: 0, 2: 0}
     kinds = {}
     widths = []
+    n_iph = n_crisp_only = 0
     stopped = False
     block = max(256, a.workers * 64)
     with Pool(a.workers, initializer=_init_worker) as pool, open(a.out, "w", encoding="utf-8-sig", newline="") as fo:
@@ -231,11 +262,15 @@ def scan(a):
                     continue
                 vs[r["v"]] += 1
                 kinds[(r["kind"], r["v"])] = kinds.get((r["kind"], r["v"]), 0) + 1
+                n_iph += r["iphone"]
+                n_crisp_only += int(r["by_crisp"] and not r["by_width"])
                 if r["width"] != "":
                     widths.append(float(r["width"]))
-                b = _bin(r["width"])
-                if a.copy_to and b and copied.get(b, 0) < a.copy_per_bin:
-                    shutil.copy2(r["path"], os.path.join(a.copy_to, f"{b}_{float(r['width']):.2f}_" + os.path.basename(r["path"])))
+                b = "C15" if (r["by_crisp"] and not r["by_width"]) else _bin(r["width"])   # v3 新判的单独一档
+                cap = a.copy_crisp if b == "C15" else a.copy_per_bin
+                if a.copy_to and b and copied.get(b, 0) < cap:
+                    shutil.copy2(r["path"], os.path.join(a.copy_to, f"{b}_{float(r['width']):.2f}_c{float(r['crisp']):.3f}_"
+                                                         + os.path.basename(r["path"])))
                     copied[b] = copied.get(b, 0) + 1
             fo.flush()
             el = time.time() - t0
@@ -246,6 +281,7 @@ def scan(a):
     for k in (KIND_SCREEN, KIND_VOUCHER, KIND_PHOTO):
         t = VOUCHER_BLUR_MIN if k == KIND_VOUCHER else BLUR_MIN
         print(f"  kind {k} (min {t}): ok {kinds.get((k, 1), 0)}  blurry {kinds.get((k, 2), 0)}  cannot {kinds.get((k, 0), 0)}")
+    print(f"  iPhone size {n_iph}: blurry only by v3 crisp rule (<= {IPHONE_CRISP_MAX_PCT}%) {n_crisp_only}")
     if widths:
         q = np.percentile(np.array(widths), [1, 5, 25, 50, 75, 95, 99, 99.5, 99.9])
         print("width percentiles 1/5/25/50/75/95/99/99.5/99.9:", " ".join(f"{x:.2f}" for x in q))
@@ -269,6 +305,7 @@ def main():
     ap.add_argument("--out", default="")
     ap.add_argument("--copy-to", default="")
     ap.add_argument("--copy-per-bin", type=int, default=40)
+    ap.add_argument("--copy-crisp", type=int, default=60, help="只被 v3 苹果原尺寸硬边那条判模糊的, 最多拷几张(C15_ 开头)")
     a = ap.parse_args()
     if a.scan:
         if not a.out:

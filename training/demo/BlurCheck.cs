@@ -28,8 +28,11 @@ namespace Ssp
         public double Threshold;        // 这一类用的门槛
         public int Edges;               // 量到的干净强边条数
         public double EdgeWidth;        // ★ 判据: 强边宽的中位数(像素); 截图 1.3~1.7, 放大 / 拍屏 / 糊过 2.3 以上
-        public double CrispFraction;    // 宽 <= 1.5 像素的边占比, 只输出
+        public double CrispFraction;    // 硬边(宽 <= 1.5 像素)占比; 苹果原尺寸截图 <= 15% 判模糊(v3)
         public bool Measured;           // false 时上面两项无意义
+        public bool IsIPhoneSize;       // 图的宽高正好是 iPhone 原生截图尺寸(v3 那条只管这种)
+        public bool ByWidth;            // 判模糊是因为 强边宽中位数 >= 门槛
+        public bool ByCrisp;            // 判模糊是因为 苹果原尺寸截图硬边占比 <= 15%(v3)
         public string Reason = "";
     }
 
@@ -52,6 +55,7 @@ namespace Ssp
     /// 4. 所有边 E 的中位数(偶数条取中间两个的平均)= EdgeWidth。边少于 MinEdges 条判不了。
     /// 5. 按原图宽高分类(PageKind), EdgeWidth >= 这一类的门槛判模糊:
     ///        截图 BlurMin 2.4; 转账凭证图 VoucherBlurMin 3.1; 照片尺寸 BlurMin 2.4(只做标记)。
+    /// 6. (v3)宽高正好是 iPhone 原生截图尺寸的, 硬边(E &lt;= 1.5)条数 * 100 &lt;= 15 * 总条数 也判模糊。
     ///
     /// 服务器实测(2026-11-16, 11 月真图白图 / 蓝图各随机 3 万张, 量到 29,939 / 29,932 张)
     /// ---------------------------------------------------------------------------------
@@ -71,6 +75,17 @@ namespace Ssp
     ///     转账凭证图再缩小到宽 1100 以下(比如 TG 1280 -> 819x1280)就按截图算, 本机 30 张里 20 张判模糊(2.40~2.60);
     ///     服务器上传的图里这种尺寸 >= 2.4 的 6 万张里只有 1 张, 所以没放宽。
     ///
+    /// v3(2026-12-07, 经理 1210 那张 1290x2796 模糊图, 后台和 v2 都放过了): 苹果原尺寸截图再加一条
+    /// -----------------------------------------------------------------------------------------
+    ///     图的宽高正好是 iPhone 原生截图尺寸时, 硬边(宽 &lt;= 1.5 像素)占比 &lt;= IPhoneCrispMaxPercent 15% 也判模糊。
+    ///     苹果截图按屏幕像素直接画, 硬边占一半左右; 整页被放大过一遍(假图工具先画小图再放大到苹果尺寸), 硬边几乎没有。
+    ///     1210 那张: 强边宽中位数 2.16 &lt; 2.4(v2 判清楚), 硬边只占 9.4%。
+    ///     这一类假图 4 张(都是 1290x2796: 11-16 900 元 2.5%, 11-30 噪点 6.7%, 1210 9.4%, 服务器噪点普查改过的 0.2%),
+    ///       JPEG 95~40 重存最高 9.7%, 全判模糊; 本机苹果尺寸真图 203 张原图最低 41%, JPEG 40 重存最低 28%, 0 张判;
+    ///       服务器 11 月 1~4 日 苹果尺寸 28,514 张: &lt;= 15% 的 3 张(1 张 v2 本来就判), 新多判 2 张, 万分之 0.7。
+    ///     只看比例不看宽: 宽对 JPEG 敏感(真图 JPEG 40 重存 203 张里 11 张 >= 2.0), 比例不敏感。
+    ///     尺寸不对的图(缩小过、裁过、安卓)这条不管, 还是只按宽判: 安卓 1260x2800 这类真图本来就软。
+    ///
     /// ★ 传上传的原图, 不要先缩放: 类别按原图宽高认, 缩小会让边变硬、分数变低。
     /// 和 training/blur_check.py 逐步对应(解码成彩色 -> 转灰 -> 量边 -> 中位数 -> 按类别比门槛), 改一边要同步改另一边。
     /// 无静态可变状态, 可多线程调用。
@@ -83,6 +98,15 @@ namespace Ssp
         public const int MinEdges = 200;        // 干净的强边少于这么多条判不了
         public const double BlurMin = 2.4;      // 截图 / 照片: 中位边宽 >= 这个判模糊
         public const double VoucherBlurMin = 3.1;   // 转账凭证图: 本身就虚(真图最高 2.88, JPEG 40 重存最高 2.98)
+        public const double CrispE = 1.5;           // 边宽 <= 这个算硬边
+        public const int IPhoneCrispMaxPercent = 15;    // v3: 苹果原尺寸截图硬边占比 <= 15% 判模糊
+
+        /// <summary>iPhone 原生截图尺寸(竖屏), 和 AmountNoiseCheck / AmountYCheck / YenCheck 的表一样。</summary>
+        static readonly System.Collections.Generic.HashSet<(int W, int H)> IPhoneSizes = new()
+        {
+            (640, 1136), (750, 1334), (1242, 2208), (828, 1792), (1125, 2436), (1242, 2688), (1170, 2532),
+            (1284, 2778), (1179, 2556), (1290, 2796), (1206, 2622), (1320, 2868), (1260, 2736),
+        };
 
         /// <summary>
         /// 只按原图宽高分类(和 blur_check.py 的 page_kind 一样):
@@ -120,6 +144,7 @@ namespace Ssp
 
             int W = image.Width, H = image.Height;
             res.Kind = PageKind(W, H);
+            res.IsIPhoneSize = IPhoneSizes.Contains((W, H));
             res.Threshold = res.Kind == BlurPageKind.VoucherImage ? VoucherBlurMin : BlurMin;
             double t = res.Threshold;
             byte[] g = new byte[W * H];
@@ -149,21 +174,32 @@ namespace Ssp
             int n = a.Length;
             double med = n % 2 == 1 ? a[n / 2] : (a[n / 2 - 1] + a[n / 2]) / 2.0;
             int crisp = 0;
-            foreach (double v in a) if (v <= 1.5) crisp++;
+            foreach (double v in a) if (v <= CrispE) crisp++;
             res.EdgeWidth = med;
             res.CrispFraction = (double)crisp / n;
             res.Measured = true;
+            res.ByWidth = med >= t;
+            // 整数比, 和 blur_check.py 逐位一样
+            res.ByCrisp = res.IsIPhoneSize && (long)crisp * 100 <= (long)IPhoneCrispMaxPercent * n;
             var ci = CultureInfo.InvariantCulture;
             string kn = KindName(res.Kind);
-            if (med >= t)
+            string pct = (100.0 * crisp / n).ToString("0.0", ci);
+            if (res.ByWidth)
             {
                 res.Verdict = BlurVerdict.Suspicious;
                 res.Reason = $"模糊: {kn}, 强边宽中位数 {med.ToString("0.00", ci)} 像素 >= {t.ToString("0.0", ci)}(截图一般 1.3~1.7), 边 {n} 条";
             }
+            else if (res.ByCrisp)
+            {
+                res.Verdict = BlurVerdict.Suspicious;
+                res.Reason = $"模糊: 苹果原尺寸截图, 硬边只占 {pct}% <= {IPhoneCrispMaxPercent}%(苹果截图一般 40%~65%, 整页放大过才这么少), " +
+                             $"强边宽中位数 {med.ToString("0.00", ci)} 像素, 边 {n} 条";
+            }
             else
             {
                 res.Verdict = BlurVerdict.Ok;
-                res.Reason = $"清楚: {kn}, 强边宽中位数 {med.ToString("0.00", ci)} 像素 < {t.ToString("0.0", ci)}, 边 {n} 条";
+                res.Reason = $"清楚: {kn}, 强边宽中位数 {med.ToString("0.00", ci)} 像素 < {t.ToString("0.0", ci)}" +
+                             (res.IsIPhoneSize ? $", 苹果原尺寸硬边占 {pct}% > {IPhoneCrispMaxPercent}%" : "") + $", 边 {n} 条";
             }
             return res;
         }
