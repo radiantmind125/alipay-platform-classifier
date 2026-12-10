@@ -94,12 +94,12 @@ namespace Ssp.AmountColorTest
             if (outCsv != null)
             {
                 using var o = new StreamWriter(outCsv, false, new UTF8Encoding(true));
-                o.WriteLine("path,err,W,H,v,reason,am_a,am_b,am_x0,am_x1,st_a,st_b,st_ink,bg,ink,C,digit_h,n_dig,amt_ink,amt_core,minus,edge,label");
+                o.WriteLine("path,err,W,H,v,reason,am_a,am_b,am_x0,am_x1,st_a,st_b,st_ink,bg,ink,C,digit_h,n_dig,amt_ink,amt_core,minus,edge,label,label_n,label_dark");
                 foreach (var (path, err, w, h, r) in all)
                     o.WriteLine(string.Join(",", Csv(path), Csv(err), w, h, (int)r.Verdict, Csv(r.Reason),
                         N(r.AmountTop), N(r.AmountBottom), N(r.AmountLeft), N(r.AmountRight), N(r.StatusTop), N(r.StatusBottom),
                         N(r.StatusInk), N(r.Background), N(r.Ink), N(r.Contrast), N(r.DigitHeight), N(r.DigitCount),
-                        N(r.AmountInk), N(r.AmountCore), N(r.HasMinus), N(r.Edge), N(r.LabelCore)));
+                        N(r.AmountInk), N(r.AmountCore), N(r.HasMinus), N(r.Edge), N(r.LabelCore), N(r.LabelPixels), N(r.LabelDark)));
                 Console.WriteLine($"csv -> {outCsv}");
             }
             return 0;

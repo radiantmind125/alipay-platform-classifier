@@ -31,6 +31,8 @@ namespace Ssp
         public int HasMinus = -1;        // 金额前面有负号 1 / 没有 0
         public int Edge = -1;            // 卡片左边外面页面底色(灰度出现最多的值): 支付宝 245, 造假工具 244 / 246
         public int LabelCore = -1;       // 下面几行左边灰标签出现最多的灰度: 支付宝 153, 造假工具 150; 像素不够 -1
+        public int LabelPixels = -1;     // 同样那几行、同样 x 里 标签灰(120~185 中性)像素个数
+        public int LabelDark = -1;       // 同样那几行、同样 x 里 黑像素(灰度 < 100 中性)个数: 支付宝 / 造假 0~1, 高对比度文字 150 以上
         public string Reason = "";
     }
 
@@ -46,6 +48,9 @@ namespace Ssp
     ///   B. 金额和交易成功都纯黑, 但页面灰底(238~250)和标签灰(140~165)还是支付宝的颜色 -> 可疑
     ///      (造假工具的配色: 字 0 / 标签 150 / 底 244)。整张调过对比度的真图灰底、标签会跟着变, 不判。
     ///   两条都要金额前面有负号(支出): 带 ¥ 的消息卡片、支付成功页、+ 收入页本来就可能是黑字, 不判。
+    ///   安卓"高对比度文字"打开的真图: 深色字变纯黑, 灰标签变白字黑描边(安卓 15 起是黑底框); 图再缩小一点描边糊成灰,
+    ///   标签灰会量到 150 左右, B 会误判(模拟 50 张真图, 缩到 0.6 有 37 张)。标签那一列有黑描边 / 黑底 -> 不判
+    ///   (造假图标签列黑像素 0~1 个, 高对比度模拟 150 个以上)。
     ///   金额核心色 38~64(#333) -> Ok; 其他 -> CannotDetermine。
     ///
     /// 实测(2026-12-10):
@@ -66,7 +71,9 @@ namespace Ssp
     ///  9. 页面灰底: x 在 [W*4/1000, max(+1, W*16/1000))、名字顶到交易成功底 这几行灰度出现最多的值。
     /// 10. 标签灰: 交易成功 下面最多 3 条从 0.12W 以内起的行带, x 在 [W*3/100, W*22/100) 里
     ///     灰度 120~185 且 max - min &lt; 30 的像素出现最多的灰度; 不到 20 个像素记 -1。
-    /// 11. 纯黑 = 金额墨 &lt;= 12 且 核心色 &lt;= 12。纯黑: 没负号 -&gt; 0; 交易成功 &gt;= 30 -&gt; 2(A);
+    ///     同样的行和 x 里数 标签灰像素个数 LabelPixels、灰度 &lt; 100 且 max - min &lt; 30 的黑像素个数 LabelDark。
+    /// 11. 纯黑 = 金额墨 &lt;= 12 且 核心色 &lt;= 12。纯黑: 没负号 -&gt; 0;
+    ///     LabelDark &gt;= 10 且 LabelDark * 20 &gt; LabelPixels -&gt; 0(高对比度文字); 交易成功 &gt;= 30 -&gt; 2(A);
     ///     交易成功 &lt;= 20 且 灰底 238~250 且 标签 140~165 -&gt; 2(B); 其他 -&gt; 0。
     ///     不纯黑: 核心色 38~64 -&gt; 1, 其他 -&gt; 0。
     ///
@@ -85,6 +92,8 @@ namespace Ssp
         public const int EdgeLo = 238, EdgeHi = 250;
         /// <summary>B: 标签灰范围(支付宝 #999 = 153, 造假工具 150; 整张压暗过的会低于 140)。</summary>
         public const int LabelLo = 140, LabelHi = 165;
+        /// <summary>高对比度文字: 标签列黑像素(灰度 &lt; LabelDarkGray)&gt;= HctMinDark 个 且 * HctRatio &gt; 标签灰像素 -&gt; 不判。</summary>
+        public const int LabelDarkGray = 100, HctMinDark = 10, HctRatio = 20;
         /// <summary>金额核心色在这个范围算 #333(Ok)。</summary>
         public const int OkLo = 38, OkHi = 64;
         /// <summary>数字高不到这个像素数不判(笔画太细, 核心色量不准)。</summary>
@@ -412,7 +421,7 @@ namespace Ssp
             {
                 int lx0 = W * 3 / 100, lx1 = W * 22 / 100;
                 var hl = new long[256];
-                long nl = 0;
+                long nl = 0, nd = 0;
                 for (int j = amt + 2; j < Math.Min(B.Count, amt + 5); j++)
                 {
                     var t = B[j];
@@ -424,10 +433,14 @@ namespace Ssp
                         {
                             long k = (long)y * W + x;
                             int gv = gl[(long)(y - t.A) * lw + (x - lx0)];
-                            if (gv >= LabelGrayLo && gv <= LabelGrayHi && mx[k] - mn[k] < LabelChroma) { hl[gv]++; nl++; }
+                            if (mx[k] - mn[k] >= LabelChroma) continue;
+                            if (gv >= LabelGrayLo && gv <= LabelGrayHi) { hl[gv]++; nl++; }
+                            else if (gv < LabelDarkGray) nd++;
                         }
                 }
                 res.LabelCore = nl >= 20 ? Mode(hl) : -1;
+                res.LabelPixels = (int)nl;
+                res.LabelDark = (int)nd;
             }
 
             // 11. 判
@@ -438,6 +451,11 @@ namespace Ssp
                 if (!minus)
                 {
                     res.Reason = $"金额纯黑(墨 {ai}), 但前面没有负号(不是支出的账单详情), 不判"; return res;
+                }
+                if (res.LabelDark >= HctMinDark && (long)res.LabelDark * HctRatio > res.LabelPixels)
+                {
+                    res.Reason = $"金额纯黑(墨 {ai}), 但标签那一列有黑描边或黑底(黑 {res.LabelDark} 个, 标签灰 {res.LabelPixels} 个), 像手机开了高对比度文字, 不判";
+                    return res;
                 }
                 if (si >= StatusGreyMin)
                 {

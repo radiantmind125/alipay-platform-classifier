@@ -18,6 +18,9 @@ TextColorCheck 只看下面卡片里 左标签右取值 的取值字, 金额本�
   B. 金额和交易成功都纯黑, 但页面灰底(238~250)和标签灰(140~165)还是支付宝的颜色 -> 可疑(造假工具的配色:
      字 0 / 标签 150 / 底 244)。整张调过对比度的真图灰底、标签也会跟着变, 不判。
   两条都要金额前面有负号(支出的账单详情): 带 ¥ 的消息卡片、支付成功页、+ 收入页本来就可能是黑字, 不判。
+  安卓"高对比度文字"打开的真图: 深色字变纯黑, 灰标签变白字黑描边(安卓 15 起是黑底框); 图再缩小一点, 描边糊成灰,
+  标签灰会量到 150 左右, B 会把真图判 2(模拟 50 张真图, 缩到 0.6 有 37 张)。标签那一列有黑描边 / 黑底 -> 不判
+  (造假图标签列黑像素 0~1 个, 高对比度模拟 150 个以上)。
   金额是 #333(核心色 38~64) -> 正常; 其他 -> 判不了。
 
 做法(和 AmountColorCheck.cs 一步一步对应, 改一边要同步改另一边)
@@ -39,9 +42,11 @@ TextColorCheck 只看下面卡片里 左标签右取值 的取值字, 金额本�
 9. 页面灰底 Edge: 卡片左边外面 x 在 [W*4/1000, max(那个+1, W*16/1000)) 、名字顶到交易成功底 这几行的灰度出现最多的值。
 10. 标签灰 LabelCore: 交易成功 下面最多 3 条从 0.12W 以内起的行带, x 在 [W*3/100, W*22/100) 里
     灰度 120~185 且 max - min < 30 的像素, 出现最多的灰度; 不到 20 个像素记 -1。
+    同样的行和 x 里: LabelPixels = 这些标签灰像素个数, LabelDark = 灰度 < 100 且 max - min < 30 的像素个数。
 11. 判:
     黑 = AmountInk <= 12 且 AmountCore <= 12。
     黑 且 没负号 -> 0;
+    黑 且 LabelDark >= 10 且 LabelDark * 20 > LabelPixels -> 0(高对比度文字);
     黑 且 StatusInk >= 30 -> 2(A);
     黑 且 StatusInk <= 20 且 Edge 238~250 且 LabelCore 140~165 -> 2(B);
     黑 的其他 -> 0;
@@ -72,6 +77,9 @@ STATUS_GREY_MIN = 30     # A: 交易成功 2% 分位 >= 30 算 #333(真图 46~55
 STATUS_BLACK_MAX = 20    # B: 交易成功 2% 分位 <= 20 算纯黑
 EDGE_LO, EDGE_HI = 238, 250      # 支付宝页面灰底 #F5F5F5 = 245, 造假工具 244 / 246; 整页白 / 调亮过的 > 250
 LABEL_LO, LABEL_HI = 140, 165    # 支付宝标签 #999 = 153, 造假工具 150
+LABEL_DARK_GREY = 100    # 标签列里灰度 < 100 的中性像素算黑(高对比度文字的黑描边 / 黑底)
+HCT_MIN_DARK = 10        # 标签列黑像素 >= 10 个 且 超过标签灰像素的 1/20 -> 高对比度文字, 不判
+HCT_RATIO = 20
 OK_LO, OK_HI = 38, 64            # 金额核心色在这里算 #333
 MIN_DIGIT_H = 20         # 数字高不到 20 像素不判(笔画太细, 核心色量不准)
 INK = 200
@@ -259,6 +267,7 @@ def check_bgr(img):
     # 10. 标签灰
     lx0, lx1 = W * 3 // 100, W * 22 // 100
     picked = []
+    ldark = 0
     for t in B[amt + 2:amt + 5]:
         if t[2] * 100 > 12 * W:
             continue
@@ -266,14 +275,21 @@ def check_bgr(img):
         gg = cv2.cvtColor(blk, cv2.COLOR_BGR2GRAY)
         ch_ = blk.max(axis=2).astype(np.int16) - blk.min(axis=2)
         picked.append(gg[(gg >= 120) & (gg <= 185) & (ch_ < 30)])
+        ldark += int(((gg < LABEL_DARK_GREY) & (ch_ < 30)).sum())
     lp = np.concatenate(picked) if picked else np.zeros(0, np.uint8)
     r["label"] = _mode(lp) if lp.size >= 20 else -1
+    r["label_n"] = int(lp.size)
+    r["label_dark"] = ldark
 
     ai, ac, si, e, lb = r["amt_ink"], r["amt_core"], r["st_ink"], r["edge"], r["label"]
     black = ai <= BLACK_MAX and 0 <= ac <= BLACK_MAX
     if black:
         if not minus:
             r["reason"] = f"金额纯黑(墨 {ai}), 但前面没有负号(不是支出的账单详情), 不判"
+            return r
+        if ldark >= HCT_MIN_DARK and ldark * HCT_RATIO > lp.size:
+            r["reason"] = (f"金额纯黑(墨 {ai}), 但标签那一列有黑描边或黑底(黑 {ldark} 个, 标签灰 {lp.size} 个), "
+                           f"像手机开了高对比度文字, 不判")
             return r
         if si >= STATUS_GREY_MIN:
             r["v"] = 2
@@ -301,7 +317,7 @@ def read_bgr(path):
 
 
 COLS = ["path", "err", "W", "H", "v", "reason", "am_a", "am_b", "am_x0", "am_x1", "st_a", "st_b", "st_ink", "bg", "ink", "C",
-        "digit_h", "n_dig", "amt_ink", "amt_core", "minus", "edge", "label", "sec"]
+        "digit_h", "n_dig", "amt_ink", "amt_core", "minus", "edge", "label", "label_n", "label_dark", "sec"]
 
 
 def _init_worker():
