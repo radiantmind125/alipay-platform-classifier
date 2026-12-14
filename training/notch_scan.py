@@ -78,6 +78,23 @@ r"""账单详情页 "标签  请选择 >" 下面 "为您推荐" 气泡的小尖�
   -> 形状守卫: 要判可疑时 每行加宽在 1.93~2.03 且 残差 <= 1.5, 不然判不了(0)。只会把 2 改成 0, 不会多判。
      两半普查: 101 -> 100(99 老假图 + 851x1848), 125 -> 122(全是老假图)。
 
+第二种判法(2026-12-14, 经理 1218: 国王支付 苹果 1320x2868 假图, 商户 "正常的没有这么大空间")
+------------------------------------------------------------------------------------------
+  这张假图第一种判法判 1: 字底到尖角 13 像素 = 0.0098 W, 差一点。服务器普查: 苹果的尖角间距不跟页面宽等比例,
+  1320 宽真图本来就 10~12.5 像素(1170 宽 5 像素), 假图只比同尺寸真图远 1 个像素左右, 第一种的线不能降。
+  ★ 这个造假工具把整个 账单管理 那块重画了(本机 84 张 1320 宽真图这一块一模一样): 行距变小(真图 138~141 像素,
+    假图 126), 气泡没跟着往上收。所以再量:
+        气泡顶到 标签 > 箭头中心 / 行距     行距 = 上一行(账单分类)> 箭头中心到 标签 > 箭头中心
+    行距和气泡都跟着字号、页面宽一起变, 比值换手机换字号都不变(本机小字号 1080x2400 行距 0.085 W 的真图也是 0.50)。
+  本机真图 2,762 张(去掉拼音页、去掉 111 老假图): 最大 0.521(1284x2778); 1218 假图 0.586, 老造假工具苹果假图
+  0.58~0.61(1179 / 1320, 111 已经抓到)。进财安卓假图 0.515(第一种判法抓)。
+  判法: (气泡顶到箭头中心 - 1 像素) / 行距 >= 0.55 判可疑; 不减 1 像素过线、减了不过线判不了(0);
+        行距 / W 不在 0.075~0.13(上一行不是紧挨着的 账单分类)这条不用。形状守卫、拼音页照样管。
+  两种判法有一种判可疑就判可疑。
+  实验室复测(12-14): 本机 4,358 张 x 19 种(JPEG 95~40、缩 0.75~0.5、放大 1.185、TG、模糊、锐化)第二种判法 0 张判可疑
+  (处理后最大 0.536); 696 张 x 140 种狠处理(缩 0.33~0.6 + JPEG 35~80 + 放大)0 张(最大 0.556, 差在 1 像素以内 + 形状守卫, 判 0)。
+  1218 假图 19 种 18 种判可疑(JPEG 40 判 0)。
+
 和 demo/NotchGapCheck.cs 逐步对应, 改一边要同步改另一边。
 ★ 为了和 C# 逐位一样: 灰度用 float64, 3x3 模糊自己算([1 2 1] / 4, 边上镜像 = OpenCV 默认), 直线拟合用顺序求和的公式,
   去残差最大的 20% 用稳定排序(残差一样按行号)。
@@ -125,12 +142,19 @@ NH_W_RANGE = (0.026, 0.040)  # 尖角高 / W 要在这个范围(真图 0.0258~0.
 # 形状守卫(2026-12-05 复测后加的): 要判可疑时尖角形状必须还是支付宝画的那个, 不然不判
 SLOPE_RANGE = (1.93, 2.03)  # 每行加宽: 支付宝 2.000; 假图(气泡原样往下挪)1.997~2.002, 压缩缩放后 1.94~2.01
 SHAPE_RESID_MAX = 1.5       # 直线拟合最大残差; 假图压到 JPEG 40 也 <= 1.2
-ARROW_INK = 12              # 算箭头中心时, 比底色暗这么多以上的才算墨迹
+# 第二种判法(2026-12-14, 经理 1218 苹果假图): 气泡顶离 标签 的 > 箭头中心多远, 按行距(上一行 账单分类 的 > 箭头中心到
+# 标签 的 > 箭头中心)算。行距和气泡都跟着字号、页面宽一起变, 比值换手机换字号都不变。
+PITCH_TOP_MIN = 0.55        # (气泡顶 - 箭头中心 - PITCH_FIRM) / 行距 >= 它判可疑; 本机真图最大 0.521, 1218 假图 0.586
+PITCH_FIRM = 1.0            # 再量短这么多像素也还过线才算
+PITCH_W_RANGE = (0.075, 0.13)   # 行距 / W 要在这个范围(真图 0.081~0.116), 不然上一行不是紧挨着的 账单分类, 这条不用
+ARROW_INK = 12            # 算箭头中心时, 比底色暗这么多以上的才算墨迹
 VERDICT = {0: "CannotDetermine", 1: "Ok", 2: "Suspicious"}
 
 # 普查报表里数一数各条线以上有多少页
 GAP_W_LINES = (0.0090, 0.0095, 0.0100, 0.0105, 0.0110, 0.0115, 0.0120)
 CROP_GAP_W = 0.0095         # gap / 页面宽 >= 这个的全部存小图(判可疑的也存)
+CROP_TOP_P = 0.53           # 第二种判法: 气泡顶到箭头中心 / 行距 >= 这个的也存小图(PHI)
+TOP_P_LINES = (0.50, 0.51, 0.52, 0.53, 0.54, 0.55, 0.56, 0.58)
 ORIG_GAP_W = 0.0105         # (老普查用的)
 
 
@@ -311,15 +335,28 @@ def decide(m, W):
            f" = 页面宽的 {d_ac / W:.4f}")
     firm = ((gap - GAP_FIRM) / W >= GAP_W_MIN and (d_ac - DAC_FIRM) / nh >= DAC_NH_MIN
             and (d_ac - DAC_FIRM) / W >= DAC_W_MIN)
-    if firm:
+    near = gap / W >= GAP_W_MIN and d_ac / nh >= DAC_NH_MIN and d_ac / W >= DAC_W_MIN
+    # 第二种(12-14): 气泡顶到 标签 箭头中心 / 行距。上一行量不到、或者不是紧挨着的(行距不在范围里)就只用第一种
+    pitch = m.get("pitch")
+    pfirm = pnear = False
+    if pitch is not None and PITCH_W_RANGE[0] <= pitch / W <= PITCH_W_RANGE[1]:
+        top = m["body"] - m["ac"]
+        txt += f", 气泡顶到箭头中心 {top:.1f} 像素 = 行距 {pitch:.1f} 像素的 {top / pitch:.3f} 倍"
+        pfirm = (top - PITCH_FIRM) / pitch >= PITCH_TOP_MIN
+        pnear = top / pitch >= PITCH_TOP_MIN
+    else:
+        txt += ", 行距量不到"
+    if firm or pfirm:
         # 形状守卫(12-05): 尖角形状不是支付宝画的那个(每行加宽 2.00、边直), 说明图被狠压缩再放大过,
         # 尖角最淡的顶被吃掉, 量出来的尖角顶偏低, 三条会一起假变大 -> 不判
         if not (SLOPE_RANGE[0] <= m["slope"] <= SLOPE_RANGE[1]) or m["resid"] > SHAPE_RESID_MAX:
             return 0, (txt + f", 但是尖角形状变了(每行加宽 {m['slope']:.2f}, 残差 {m['resid']:.1f}),"
                        " 图被压缩放大过, 量不准, 不判")
-        return 2, "尖角离 请选择 太远(气泡整个往下挪了): " + txt
-    if gap / W >= GAP_W_MIN and d_ac / nh >= DAC_NH_MIN and d_ac / W >= DAC_W_MIN:
-        return 0, txt + ", 三条都过线但差在测量误差以内, 不判"
+        if firm:
+            return 2, "尖角离 请选择 太远(气泡整个往下挪了): " + txt
+        return 2, "气泡离 标签 那一行太远(按行距算, 气泡整个往下挪了): " + txt
+    if near or pnear:
+        return 0, txt + ", 过线但差在测量误差以内, 不判"
     return 1, "正常: " + txt
 
 
@@ -337,9 +374,10 @@ def measure_img(bgr, path=""):
         out["why"] = out["reason"] = "没有 灰字 + > 的行"
         return out
     got, whys = [], []
-    for r in rows:
+    for i, r in enumerate(rows):
         res, why = _bubble_below(g, r, W, H)
         if res:
+            res["row_i"] = i
             got.append(res)
         else:
             whys.append(why)
@@ -353,6 +391,14 @@ def measure_img(bgr, path=""):
     for x in got[1:]:
         if x["resid"] < res["resid"]:
             res = x
+    # 行距(12-14): 上一行(find_rows 从上往下排, 就是 rows[i - 1], 一般是 账单分类)的 > 箭头中心到这一行的 > 箭头中心。
+    # 底色用这一行量到的(都在同一张白卡片上)。量不到就是 None, 只用第一种判法
+    res["pitch"] = None
+    i = res["row_i"]
+    if i > 0:
+        acp = _arrow_centre(g, rows[i - 1], res["bg"], H)
+        if acp is not None:
+            res["pitch"] = res["ac"] - acp
     v, reason = decide(res, W)
     if v == 2 and _is_pinyin_page(bgr):
         # 拼音模式整个版面大一号, 没量过几张, 不判(和 111 一样只在要判可疑时才查)
@@ -374,10 +420,15 @@ def measure_img(bgr, path=""):
     out["dac_w"] = round(res["d_ac"] / W, 5)
     out["ar_gw"] = round(res["ar_gap"] / W, 5)
     out["ar_r"] = round(res["ar_gap"] / res["ar_h"], 4) if res["ar_h"] else ""
+    p = res["pitch"]
+    out["pitch"] = round(p, 3) if p is not None else ""
+    out["pitch_w"] = round(p / W, 5) if p else ""
+    out["top_p"] = round((res["body"] - res["ac"]) / p, 4) if p else ""
     return out
 
 
-COLS = ["path", "W", "H", "ios", "found", "why", "v", "verdict", "gap_w", "dac_nh", "dac_w", "gap", "d_ac", "ac", "gap_nh", "gap_h",
+COLS = ["path", "W", "H", "ios", "found", "why", "v", "verdict", "gap_w", "dac_nh", "dac_w", "top_p", "pitch_w", "pitch",
+        "gap", "d_ac", "ac", "gap_nh", "gap_h",
         "body_w", "nh_w", "notch_h", "slope", "resid", "bg", "bubble", "cx_rel", "tb", "apex", "body", "y", "h", "text_left", "text_right",
         "arrow_right", "ar_gap", "ar_h", "ar_gw", "ar_r", "n_cand", "reason"]
 
@@ -421,6 +472,8 @@ def score_one(p):
             tag = "SUSP"
         elif r["gap_w"] >= CROP_GAP_W:
             tag = "HI"
+        elif r["top_p"] != "" and r["top_p"] >= CROP_TOP_P:
+            tag = "PHI"
         elif hsh % 400 == 0:
             tag = "SAMPLE"
         if tag:
@@ -470,10 +523,42 @@ def report(rows, a, n_pages, whys):
     for k, n in zr.most_common(8):
         print(f"    v=0 reason  {n:6,}  {k}")
     sus = sorted([r for r in ok if int(r["v"]) == 2], key=lambda r: -float(r["gap_w"]))
-    print(f"\n  ALL v=2 ({len(sus)}): gap_w, dac_nh, dac_w, gap px, notch_h, 111 gap/W, OLD111, size, file")
+    route = lambda r: "R1" if r["reason"].startswith("尖角离") else "R2"  # noqa: E731  R1 = 第一种(三条), R2 = 第二种(行距)
+    print(f"\n  ALL v=2 ({len(sus)}): route (R1 notch 3 lines / R2 pitch), gap_w, dac_nh, dac_w, top_p, gap px, notch_h, 111 gap/W,"
+          " OLD111, size, file")
     for r in sus:
-        print(f"    {float(r['gap_w']):.4f}  {float(r['dac_nh']):.3f}  {float(r['dac_w']):.4f}  {float(r['gap']):6.2f}  "
-              f"{float(r['notch_h']):5.1f}  {r['ar_gw']}  {'OLD111' if old(r) else 'normal'}  {r['W']}x{r['H']}  {os.path.basename(r['path'])}")
+        print(f"    {route(r)}  {float(r['gap_w']):.4f}  {float(r['dac_nh']):.3f}  {float(r['dac_w']):.4f}  {r['top_p']}  "
+              f"{float(r['gap']):6.2f}  {float(r['notch_h']):5.1f}  {r['ar_gw']}  {'OLD111' if old(r) else 'normal'}  {r['W']}x{r['H']}  "
+              f"{os.path.basename(r['path'])}")
+    rc = collections.Counter(route(r) for r in sus)
+    print(f"  v=2 by route: R1 {rc['R1']:,}  R2 only {rc['R2']:,};  R2-only and 111 normal: "
+          f"{sum(1 for r in sus if route(r) == 'R2' and not old(r)):,}")
+    # 第二种判法(12-14): 气泡顶到箭头中心 / 行距 的分布
+    tp = [r for r in ok if r.get("top_p") not in ("", None) and PITCH_W_RANGE[0] <= float(r["pitch_w"]) <= PITCH_W_RANGE[1]]
+    print(f"\n  pitch route measured (pitch / W in range): {len(tp):,} of {len(ok):,}")
+    for kind, sel in (("iphone", lambda r: r["ios"] == 1), ("other", lambda r: r["ios"] != 1)):
+        for o_name, o_sel in (("111 normal", lambda r: not old(r)), ("OLD111", old)):
+            v = [float(r["top_p"]) for r in tp if sel(r) and o_sel(r)]
+            if v:
+                print(f"    {kind:6s} {o_name:10s} {len(v):8,}  top_p min/p1/p50/p99/p99.9/p99.99/max  "
+                      + _pct(v, [0, 1, 50, 99, 99.9, 99.99, 100]))
+    v = np.array([float(r["top_p"]) for r in tp if not old(r)])
+    if len(v):
+        print("    111 normal top_p >= " + "  ".join(f"{t:.2f}: {int((v >= t).sum())}" for t in TOP_P_LINES))
+    hi_p = sorted([r for r in tp if float(r["top_p"]) >= 0.53], key=lambda r: -float(r["top_p"]))
+    print(f"\n  ALL top_p >= 0.53 ({len(hi_p)}): top_p, pitch_w, v, gap_w, dac_nh, slope, resid, 111 gap/W, OLD111, size, file")
+    for r in hi_p[:400]:
+        print(f"    {float(r['top_p']):.4f}  {float(r['pitch_w']):.4f}  v={r['v']}  {float(r['gap_w']):.4f}  {float(r['dac_nh']):.3f}  "
+              f"{float(r['slope']):.3f}  {float(r['resid']):.2f}  {r['ar_gw']}  {'OLD111' if old(r) else 'normal'}  {r['W']}x{r['H']}  "
+              f"{os.path.basename(r['path'])}")
+    by = collections.defaultdict(list)
+    for r in tp:
+        if not old(r):
+            by[f"{r['W']}x{r['H']}"].append(float(r["top_p"]))
+    print("\n  top_p by resolution, 111 normal (pages, p50 / p99 / max):")
+    for k, vv in sorted(by.items(), key=lambda kv: -len(kv[1]))[:30]:
+        x = np.array(vv)
+        print(f"    {k:<12}{len(x):>7,}   {np.median(x):.4f} / {np.percentile(x, 99):.4f} / {x.max():.4f}")
     # 和 111(请选择 和 > 横着的间距)对一下: 111 第二条 gap/W < 0.0175 是老造假工具
     print("\n  cross with 111 (> arrow gap / W < 0.0175 = old fake tool):  notch gap_w band -> pages, of which 111 < 0.0175")
     for lo, hi in ((0, 0.0090), (0.0090, 0.0100), (0.0100, 0.0110), (0.0110, 0.0120), (0.0120, 1)):
@@ -521,14 +606,26 @@ def report(rows, a, n_pages, whys):
     if a.originals:
         os.makedirs(a.originals, exist_ok=True)
         n = 0
-        for i, r in enumerate(sus[:a.max_originals], 1):
-            tag = "OLD111" if old(r) else "NEW"
+        # 111 正常的(新的, 要人看)排前面, 再按 gap_w 大的先
+        for i, r in enumerate(sorted(sus, key=lambda r: old(r))[:a.max_originals], 1):
+            tag = ("OLD111" if old(r) else "NEW") + "_" + route(r)
             try:
                 shutil.copy2(r["path"], os.path.join(a.originals, f"{tag}_{i:03d}_{float(r['gap_w']):.4f}_" + os.path.basename(r["path"])))
                 n += 1
             except OSError:
                 pass
-        print(f"\n  originals copied {n} (all v=2, largest gap_w first, at most {a.max_originals}) -> {a.originals}")
+        print(f"\n  originals copied {n} (all v=2, 111 normal first, at most {a.max_originals}) -> {a.originals}")
+        # 第二种判法: 111 正常、top_p >= 0.53 但没判可疑的, 也拿原图(看离线多近的真图长什么样)
+        d2 = os.path.join(a.originals, "PHI")
+        n = 0
+        for i, r in enumerate([r for r in hi_p if not old(r) and int(r["v"]) != 2][:a.max_originals], 1):
+            os.makedirs(d2, exist_ok=True)
+            try:
+                shutil.copy2(r["path"], os.path.join(d2, f"PHI_{i:03d}_{float(r['top_p']):.4f}_" + os.path.basename(r["path"])))
+                n += 1
+            except OSError:
+                pass
+        print(f"  originals copied {n} (111 normal, top_p >= 0.53, not v=2, at most {a.max_originals}) -> {d2}")
 
 
 def scan(a):
@@ -575,8 +672,8 @@ def scan(a):
                 if r.get("found") == 1:
                     # 内存里只留量到的页(服务器 90 万张, 全留太占内存)
                     rows.append({k: r.get(k) for k in ("path", "W", "H", "ios", "found", "v", "gap_w", "dac_nh", "dac_w", "gap",
-                                                       "gap_nh", "gap_h", "body_w", "nh_w", "notch_h", "slope", "ar_gw", "ar_r",
-                                                       "reason")})
+                                                       "gap_nh", "gap_h", "body_w", "nh_w", "notch_h", "slope", "resid", "ar_gw",
+                                                       "ar_r", "top_p", "pitch_w", "reason")})
                     hi += r["v"] == 2
                 else:
                     whys[r.get("why") or "?"] += 1
@@ -617,7 +714,7 @@ def main():
         r = measure_img(bgr, p)
         if r["found"]:
             print(f"{os.path.basename(p)}  {r['W']}x{r['H']}  v={r['v']} {r['verdict']}  gap/W {r['gap_w']:.4f}  dac_nh {r['dac_nh']}  "
-                  f"dac_w {r['dac_w']}  尖角高 {r['notch_h']:.1f}  111 gap/W {r['ar_gw']}  | {r['reason']}")
+                  f"dac_w {r['dac_w']}  top_p {r['top_p']}  尖角高 {r['notch_h']:.1f}  111 gap/W {r['ar_gw']}  | {r['reason']}")
         else:
             print(f"{os.path.basename(p)}  {r['W']}x{r['H']}  v=0  没量: {r['why']}")
 

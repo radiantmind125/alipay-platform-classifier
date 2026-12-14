@@ -33,6 +33,9 @@ namespace Ssp
         public double Residual;          // 直线拟合最大残差
         public double Background;        // 字下面的底色
         public double BubbleGray;        // 气泡的颜色
+        public bool PitchMeasured;       // 量到了行距(上一行的 &gt; 箭头), 下面两项才有意义
+        public double Pitch;             // 行距: 上一行(账单分类)&gt; 箭头中心到 标签 &gt; 箭头中心, 像素
+        public double TopToPitch;        // (气泡顶 - 标签 &gt; 箭头中心) / 行距
         public int RowY, RowHeight, TextLeft, TextRight, ArrowRight;
         public int Candidates;           // 量到的行数(一般 1)
         public bool PinyinChecked;       // 跑过拼音检查(只在要判可疑时才跑)
@@ -77,6 +80,17 @@ namespace Ssp
     ///   所以要判可疑时 每行加宽要在 SlopeLo~SlopeHi 且 残差 &lt;= ShapeResidMax, 不然判不了。
     ///   复测(另一半没看过的白图 469,949 张, 量到 135,727 张): 判可疑 122 张, 全是 111 已经抓到的老造假工具图。
     ///
+    /// 第二种判法(2026-12-14, 经理 1218: 国王支付 苹果 1320 宽假图, "正常的没有这么大空间"), 两种判法有一种过线就判可疑:
+    ///   这个造假工具把整个 账单管理 那块重画了: 行距变小(1320 宽真图 138~141 像素, 假图 126), 气泡没跟着往上收。
+    ///   尖角离 请选择 只比同尺寸真图远 1 个像素左右(1320 宽真图本来就 10~12.5 像素), 第一种判法不够。
+    ///   所以再量: 气泡顶到 标签 &gt; 箭头中心 / 行距(上一行 账单分类 的 &gt; 箭头中心到 标签 的 &gt; 箭头中心)。
+    ///   行距和气泡都跟着字号、页面宽一起变, 比值换手机换字号都不变。
+    ///   本机真图 2,762 张(苹果安卓各种尺寸、各种字号): 最大 0.521; 1218 假图 0.586, 老造假工具的苹果假图 0.58~0.61。
+    ///   (气泡顶到箭头中心 - PitchFirm) / 行距 &gt;= PitchTopMin 判可疑; 行距 / 页面宽不在 PitchWidthLo~PitchWidthHi
+    ///   (上一行不是紧挨着的)这条不用。形状守卫、拼音页照样管。
+    ///   实验室复测: 本机真图 4,358 张 x 19 种压缩缩放、696 张 x 140 种狠处理, 第二种判法 0 张判可疑;
+    ///   1218 假图 19 种里 18 种判可疑(JPEG 40 判不了)。
+    ///
     /// 和 training/notch_scan.py 逐步对应, 改一边要同步改另一边。为了逐位一样, 灰度用 double, 3x3 模糊自己算,
     /// 直线拟合顺序求和, 去残差最大的 20% 用稳定排序。
     /// 只读入参, 无静态可变状态, 可多线程调用。从文件读图请用 ImreadModes.Color。
@@ -99,6 +113,12 @@ namespace Ssp
         public const double SlopeLo = 1.93, SlopeHi = 2.03;
         /// <summary>形状守卫: 要判可疑时尖角边直线拟合的最大残差不能超过它(假图压到 JPEG 40 也 &lt;= 1.2)。</summary>
         public const double ShapeResidMax = 1.5;
+        /// <summary>第二种判法: (气泡顶 - 标签 &gt; 箭头中心 - PitchFirm) / 行距 &gt;= 它判可疑。</summary>
+        public const double PitchTopMin = 0.55;
+        /// <summary>第二种判法: 再量短这么多像素也还过线才算。</summary>
+        public const double PitchFirm = 1.0;
+        /// <summary>行距 / 页面宽 要在这个范围, 不然上一行不是紧挨着的 账单分类, 第二种判法不用。</summary>
+        public const double PitchWidthLo = 0.075, PitchWidthHi = 0.13;
 
         const int InkGray = 215, InkSat = 60;       // 字和箭头(含灰字): 灰度 &lt; 215 且饱和度 &lt; 60
         const int DarkGray = 110;                   // 左边黑字标签: 灰度 &lt; 110 且饱和度 &lt; 60
@@ -129,8 +149,9 @@ namespace Ssp
 
         sealed class Meas
         {
-            public int Y, H, TextLeft, TextRight, ArrowRight, Tb;
+            public int Y, H, TextLeft, TextRight, ArrowRight, Tb, RowIndex;
             public double Apex, Body, Gap, NotchH, Slope, Resid, Bg, Bl, Ac, DAc;
+            public double? Pitch;
         }
 
         static string F(double v, string fmt) => v.ToString(fmt, CultureInfo.InvariantCulture);
@@ -154,10 +175,10 @@ namespace Ssp
 
             var got = new List<Meas>();
             var whys = new List<string>();
-            foreach (var r in rows)
+            for (int ri = 0; ri < rows.Count; ri++)
             {
-                var m = BubbleBelow(g, r, W, H, out string why);
-                if (m != null) got.Add(m); else whys.Add(why);
+                var m = BubbleBelow(g, rows[ri], W, H, out string why);
+                if (m != null) { m.RowIndex = ri; got.Add(m); } else whys.Add(why);
             }
             if (got.Count == 0)
             {
@@ -169,6 +190,13 @@ namespace Ssp
             // 好几行都量到了(很少): 拟合残差最小的那行; 一样的取先找到的
             var best = got[0];
             foreach (var x in got.Skip(1)) if (x.Resid < best.Resid) best = x;
+            // 行距: 上一行(FindRows 从上往下排, 就是 rows[i - 1], 一般是 账单分类)的 &gt; 箭头中心到这一行的 &gt; 箭头中心。
+            // 底色用这一行量到的(都在同一张白卡片上)。量不到就只用第一种判法
+            if (best.RowIndex > 0)
+            {
+                double? acp = ArrowCentre(g, rows[best.RowIndex - 1], best.Bg, W, H);
+                if (acp != null) best.Pitch = best.Ac - acp.Value;
+            }
 
             res.Measured = true;
             res.Candidates = got.Count;
@@ -180,6 +208,12 @@ namespace Ssp
             res.GapToWidth = best.Gap / W;
             res.ArrowToApexPerNotch = best.NotchH > 0 ? best.DAc / best.NotchH : 0;
             res.ArrowToApexToWidth = best.DAc / W;
+            if (best.Pitch.HasValue)
+            {
+                res.PitchMeasured = true;
+                res.Pitch = best.Pitch.Value;
+                res.TopToPitch = (best.Body - best.Ac) / best.Pitch.Value;
+            }
 
             int v = Decide(best, W, out string reason);
             if (v == 2)
@@ -211,7 +245,19 @@ namespace Ssp
             string txt = $"字底到尖角 {F(gap, "0.0")} 像素 = 页面宽的 {F(gap / W, "0.0000")}, 箭头中心到尖角 {F(dac, "0.0")} 像素 = 尖角高的 "
                          + $"{F(dac / nh, "0.00")} 倍 = 页面宽的 {F(dac / W, "0.0000")}";
             bool firm = (gap - GapFirm) / W >= GapWidthMin && (dac - ArrowFirm) / nh >= ArrowNotchMin && (dac - ArrowFirm) / W >= ArrowWidthMin;
-            if (firm)
+            bool near = gap / W >= GapWidthMin && dac / nh >= ArrowNotchMin && dac / W >= ArrowWidthMin;
+            // 第二种(12-14): 气泡顶到 标签 箭头中心 / 行距。上一行量不到、或者不是紧挨着的(行距不在范围里)就只用第一种
+            bool pfirm = false, pnear = false;
+            if (m.Pitch.HasValue && PitchWidthLo <= m.Pitch.Value / W && m.Pitch.Value / W <= PitchWidthHi)
+            {
+                double pitch = m.Pitch.Value;
+                double top = m.Body - m.Ac;
+                txt += $", 气泡顶到箭头中心 {F(top, "0.0")} 像素 = 行距 {F(pitch, "0.0")} 像素的 {F(top / pitch, "0.000")} 倍";
+                pfirm = (top - PitchFirm) / pitch >= PitchTopMin;
+                pnear = top / pitch >= PitchTopMin;
+            }
+            else txt += ", 行距量不到";
+            if (firm || pfirm)
             {
                 // 形状守卫: 尖角形状不是支付宝画的那个(每行加宽 2.00、边直), 说明图被狠压缩再放大过,
                 // 尖角最淡的顶被吃掉, 量出来的尖角顶偏低, 三条会一起假变大 -> 不判
@@ -220,12 +266,12 @@ namespace Ssp
                     reason = txt + $", 但是尖角形状变了(每行加宽 {F(m.Slope, "0.00")}, 残差 {F(m.Resid, "0.0")}), 图被压缩放大过, 量不准, 不判";
                     return 0;
                 }
-                reason = "尖角离 请选择 太远(气泡整个往下挪了): " + txt;
+                reason = (firm ? "尖角离 请选择 太远(气泡整个往下挪了): " : "气泡离 标签 那一行太远(按行距算, 气泡整个往下挪了): ") + txt;
                 return 2;
             }
-            if (gap / W >= GapWidthMin && dac / nh >= ArrowNotchMin && dac / W >= ArrowWidthMin)
+            if (near || pnear)
             {
-                reason = txt + ", 三条都过线但差在测量误差以内, 不判";
+                reason = txt + ", 过线但差在测量误差以内, 不判";
                 return 0;
             }
             reason = "正常: " + txt;

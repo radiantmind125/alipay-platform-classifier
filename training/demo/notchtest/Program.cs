@@ -93,10 +93,10 @@ namespace Ssp.NotchTest
             if (outCsv != null)
             {
                 var sb = new StringBuilder();
-                sb.AppendLine("name,W,H,v,measured,gap,gap_w,d_ac,dac_nh,dac_w,notch_h,apex,body,ac,tb,slope,resid,bg,bubble,n_cand,pinyin_checked,reason");
+                sb.AppendLine("name,path,W,H,v,measured,gap,gap_w,d_ac,dac_nh,dac_w,notch_h,apex,body,ac,tb,slope,resid,bg,bubble,n_cand,pitch,top_p,pinyin_checked,reason");
                 foreach (var (path, w, h, r) in list)
                 {
-                    sb.Append(Path.GetFileName(path)).Append(',').Append(w).Append(',').Append(h).Append(',').Append((int)r.Verdict).Append(',')
+                    sb.Append(Path.GetFileName(path)).Append(",\"").Append(path.Replace("\"", "\"\"")).Append("\",").Append(w).Append(',').Append(h).Append(',').Append((int)r.Verdict).Append(',')
                       .Append(r.Measured ? 1 : 0).Append(',');
                     if (r.Measured)
                         sb.Append(string.Join(",", new[] { R(r.Gap), R(r.GapToWidth), R(r.ArrowToApex), R(r.ArrowToApexPerNotch), R(r.ArrowToApexToWidth),
@@ -104,6 +104,7 @@ namespace Ssp.NotchTest
                             R(r.Slope), R(r.Residual), R(r.Background), R(r.BubbleGray), r.Candidates.ToString(CultureInfo.InvariantCulture) }));
                     else
                         sb.Append(",,,,,,,,,,,,,,");
+                    sb.Append(',').Append(r.PitchMeasured ? R(r.Pitch) : "").Append(',').Append(r.PitchMeasured ? R(r.TopToPitch) : "");
                     sb.Append(',').Append(r.PinyinChecked ? 1 : 0).Append(',').Append('"').Append(r.Reason.Replace("\"", "\"\"")).Append('"').AppendLine();
                 }
                 File.WriteAllText(outCsv, sb.ToString(), new UTF8Encoding(true));
