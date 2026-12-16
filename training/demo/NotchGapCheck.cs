@@ -61,6 +61,9 @@ namespace Ssp
     ///   (字底到尖角 - 1 像素) / 页面宽 &gt;= 0.0105
     ///   (箭头中心到尖角 - 0.5 像素) / 尖角高 &gt;= 0.74
     ///   (箭头中心到尖角 - 0.5 像素) / 页面宽 &gt;= 0.0235
+    ///   2026-12-16 起: 尖角边很直(拟合残差 &lt;= CleanResidMax)时第一条放宽到 &gt;= GapWidthMinClean(0.009)。
+    ///   (1080x2388 安卓假图 CH2132916850881904640 字底到尖角 0.0098 W 差一点没过 0.0105, 判了 0; 箭头那两条 0.79 / 0.025 远超真图。
+    ///    两半普查真图多判 0 张、111 老假图 221 张变 500 多张; 本机真图压缩缩放 22 万种 0 张, 压坏的尖角残差都 &gt;= 0.83。)
     ///
     /// 服务器 2026-12-04 普查(11-04~11-20 白图随机 425,984 张, 量到 122,756 张):
     ///   随机真图: 字底到尖角最大 0.0093 W; 箭头中心到尖角最大 0.724 个尖角高、0.0243 W。
@@ -105,6 +108,10 @@ namespace Ssp
         public const double ArrowWidthMin = 0.0235;
         /// <summary>再量短这么多像素也还过线才算。</summary>
         public const double GapFirm = 1.0, ArrowFirm = 0.5;
+        /// <summary>尖角边很直(拟合残差 &lt;= CleanResidMax)时, (字底到尖角 - GapFirm) / 页面宽 放宽到 &gt;= 它(箭头那两条不变)。</summary>
+        public const double GapWidthMinClean = 0.009;
+        /// <summary>放宽字底那条时要求的最大拟合残差(图没被压坏)。</summary>
+        public const double CleanResidMax = 0.6;
         /// <summary>尖角高小于这个像素数不判: 图被缩小过。</summary>
         public const double MinNotchHeight = 14;
         /// <summary>尖角高 / 页面宽 要在这个范围, 不然不像 为您推荐 气泡。</summary>
@@ -244,8 +251,11 @@ namespace Ssp
             }
             string txt = $"字底到尖角 {F(gap, "0.0")} 像素 = 页面宽的 {F(gap / W, "0.0000")}, 箭头中心到尖角 {F(dac, "0.0")} 像素 = 尖角高的 "
                          + $"{F(dac / nh, "0.00")} 倍 = 页面宽的 {F(dac / W, "0.0000")}";
-            bool firm = (gap - GapFirm) / W >= GapWidthMin && (dac - ArrowFirm) / nh >= ArrowNotchMin && (dac - ArrowFirm) / W >= ArrowWidthMin;
-            bool near = gap / W >= GapWidthMin && dac / nh >= ArrowNotchMin && dac / W >= ArrowWidthMin;
+            double g1 = (gap - GapFirm) / W;
+            bool firm = (g1 >= GapWidthMin || (g1 >= GapWidthMinClean && m.Resid <= CleanResidMax))
+                        && (dac - ArrowFirm) / nh >= ArrowNotchMin && (dac - ArrowFirm) / W >= ArrowWidthMin;
+            // 过线但不算数(差在测量误差以内, 或者在放宽的那段但尖角边不够直) -> 判不了
+            bool near = gap / W >= GapWidthMinClean && dac / nh >= ArrowNotchMin && dac / W >= ArrowWidthMin;
             // 第二种(12-14): 气泡顶到 标签 箭头中心 / 行距。上一行量不到、或者不是紧挨着的(行距不在范围里)就只用第一种
             bool pfirm = false, pnear = false;
             if (m.Pitch.HasValue && PitchWidthLo <= m.Pitch.Value / W && m.Pitch.Value / W <= PitchWidthHi)

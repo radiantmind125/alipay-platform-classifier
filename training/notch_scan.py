@@ -95,6 +95,18 @@ r"""账单详情页 "标签  请选择 >" 下面 "为您推荐" 气泡的小尖�
   (处理后最大 0.536); 696 张 x 140 种狠处理(缩 0.33~0.6 + JPEG 35~80 + 放大)0 张(最大 0.556, 差在 1 像素以内 + 形状守卫, 判 0)。
   1218 假图 19 种 18 种判可疑(JPEG 40 判 0)。
 
+第一种判法放宽字底那条(2026-12-16)
+--------------------------------
+  1080x2388 安卓假图 CH2132916850881904640(进财那一类, 商户截图量): 尖角形状正常(每行加宽 1.994, 残差 0.13),
+  箭头中心到尖角 0.79 个尖角高 / 0.025 W(1080x2388 真图普查最多 0.70 / 0.023, 箭头到尖角 22.2~23.6 像素, 假图约 27),
+  字底到尖角 0.0098 W 差一点没到 0.0105 -> 三条不全过 -> 过线差在误差以内 -> 判 0, 自动审核过了。
+  字底那条跟字体变, 是三条里最弱的; 箭头两条才是稳的。复查(12-04 半的 HI 小图 1,402 张重新量箭头 + 12-05 半 13.5 万张):
+      字底那条降到 0.009: 真图多判 0 张, 111 老假图 221 -> 536 张;
+      本机真图(4,989 张)各种压缩缩放 22 万种里多判 2 种(720 宽缩一半 JPEG 80 再放大), 尖角拟合残差 1.11 / 1.19;
+      放宽这段里的假图原图残差 0~0.41。
+  -> 字底那条: (字底到尖角 - 1) / W >= 0.0105, 或者 >= 0.009 且尖角拟合残差 <= 0.6(图没压坏才放宽); 箭头两条不变。
+     不减 1 像素过线(字底那条按 0.009)但不算数的 -> 判不了(0)。
+
 和 demo/NotchGapCheck.cs 逐步对应, 改一边要同步改另一边。
 ★ 为了和 C# 逐位一样: 灰度用 float64, 3x3 模糊自己算([1 2 1] / 4, 边上镜像 = OpenCV 默认), 直线拟合用顺序求和的公式,
   去残差最大的 20% 用稳定排序(残差一样按行号)。
@@ -136,6 +148,11 @@ GAP_W_MIN = 0.0105          # (字底到尖角 - GAP_FIRM) / W
 DAC_NH_MIN = 0.74           # (箭头中心到尖角 - DAC_FIRM) / 尖角高
 DAC_W_MIN = 0.0235          # (箭头中心到尖角 - DAC_FIRM) / W
 GAP_FIRM = 1.0              # 再量短这么多像素也还过线才算
+# 2026-12-16(1080x2388 安卓假图 CH2132916850881904640 漏了: 字底到尖角 0.0098 W, 差一点没到 0.0105, 判 0):
+# 尖角边很直(拟合残差 <= CLEAN_RESID_MAX, 图没被压坏)时, 字底到尖角这条放宽到 GAP_W_MIN_CLEAN, 箭头那两条不变。
+# 两半普查(26 万张量到的)真图多判 0 张, 111 老假图 221 -> 500 多张; 本机真图 22 万种压缩缩放 0 张(压坏的残差都 >= 0.83)。
+GAP_W_MIN_CLEAN = 0.009
+CLEAN_RESID_MAX = 0.6
 DAC_FIRM = 0.5
 MIN_NOTCH_H = 14            # 尖角高小于这个像素数不判: 图被缩小过
 NH_W_RANGE = (0.026, 0.040)  # 尖角高 / W 要在这个范围(真图 0.0258~0.0357, 假图 0.030~0.034), 不然不像 为您推荐 气泡
@@ -333,9 +350,11 @@ def decide(m, W):
         return 0, f"尖角高是页面宽的 {nh / W:.4f}, 不像 为您推荐 气泡, 不判"
     txt = (f"字底到尖角 {gap:.1f} 像素 = 页面宽的 {gap / W:.4f}, 箭头中心到尖角 {d_ac:.1f} 像素 = 尖角高的 {d_ac / nh:.2f} 倍"
            f" = 页面宽的 {d_ac / W:.4f}")
-    firm = ((gap - GAP_FIRM) / W >= GAP_W_MIN and (d_ac - DAC_FIRM) / nh >= DAC_NH_MIN
-            and (d_ac - DAC_FIRM) / W >= DAC_W_MIN)
-    near = gap / W >= GAP_W_MIN and d_ac / nh >= DAC_NH_MIN and d_ac / W >= DAC_W_MIN
+    g1 = (gap - GAP_FIRM) / W
+    firm = ((g1 >= GAP_W_MIN or (g1 >= GAP_W_MIN_CLEAN and m["resid"] <= CLEAN_RESID_MAX))
+            and (d_ac - DAC_FIRM) / nh >= DAC_NH_MIN and (d_ac - DAC_FIRM) / W >= DAC_W_MIN)
+    # 过线但不算数(差在测量误差以内, 或者在放宽的那段但尖角边不够直) -> 判不了
+    near = gap / W >= GAP_W_MIN_CLEAN and d_ac / nh >= DAC_NH_MIN and d_ac / W >= DAC_W_MIN
     # 第二种(12-14): 气泡顶到 标签 箭头中心 / 行距。上一行量不到、或者不是紧挨着的(行距不在范围里)就只用第一种
     pitch = m.get("pitch")
     pfirm = pnear = False
@@ -523,16 +542,21 @@ def report(rows, a, n_pages, whys):
     for k, n in zr.most_common(8):
         print(f"    v=0 reason  {n:6,}  {k}")
     sus = sorted([r for r in ok if int(r["v"]) == 2], key=lambda r: -float(r["gap_w"]))
-    route = lambda r: "R1" if r["reason"].startswith("尖角离") else "R2"  # noqa: E731  R1 = 第一种(三条), R2 = 第二种(行距)
-    print(f"\n  ALL v=2 ({len(sus)}): route (R1 notch 3 lines / R2 pitch), gap_w, dac_nh, dac_w, top_p, gap px, notch_h, 111 gap/W,"
-          " OLD111, size, file")
+    def route(r):
+        """R1 = 第一种(三条), R1c = 第一种但字底那条只过了放宽线(12-16 尖角边很直那段), R2 = 第二种(行距)。"""
+        if not r["reason"].startswith("尖角离"):
+            return "R2"
+        return "R1c" if (float(r["gap"]) - GAP_FIRM) / int(r["W"]) < GAP_W_MIN else "R1"
+    print(f"\n  ALL v=2 ({len(sus)}): route (R1 notch 3 lines / R1c clean band / R2 pitch), gap_w, dac_nh, dac_w, top_p, gap px,"
+          " notch_h, 111 gap/W, OLD111, size, file")
     for r in sus:
         print(f"    {route(r)}  {float(r['gap_w']):.4f}  {float(r['dac_nh']):.3f}  {float(r['dac_w']):.4f}  {r['top_p']}  "
               f"{float(r['gap']):6.2f}  {float(r['notch_h']):5.1f}  {r['ar_gw']}  {'OLD111' if old(r) else 'normal'}  {r['W']}x{r['H']}  "
               f"{os.path.basename(r['path'])}")
     rc = collections.Counter(route(r) for r in sus)
-    print(f"  v=2 by route: R1 {rc['R1']:,}  R2 only {rc['R2']:,};  R2-only and 111 normal: "
-          f"{sum(1 for r in sus if route(r) == 'R2' and not old(r)):,}")
+    print(f"  v=2 by route: R1 {rc['R1']:,}  R1c clean band {rc['R1c']:,}  R2 only {rc['R2']:,};  R2-only and 111 normal: "
+          f"{sum(1 for r in sus if route(r) == 'R2' and not old(r)):,};  R1c and 111 normal: "
+          f"{sum(1 for r in sus if route(r) == 'R1c' and not old(r)):,}")
     # 第二种判法(12-14): 气泡顶到箭头中心 / 行距 的分布
     tp = [r for r in ok if r.get("top_p") not in ("", None) and PITCH_W_RANGE[0] <= float(r["pitch_w"]) <= PITCH_W_RANGE[1]]
     print(f"\n  pitch route measured (pitch / W in range): {len(tp):,} of {len(ok):,}")
