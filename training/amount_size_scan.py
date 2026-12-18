@@ -29,6 +29,12 @@ CH2133792887769579520 / CH2133799028343881728 / CH2133776818946355200(= 1221 fak
 7. 0: 数字块里正好一个洞(块外接框里不和框边连通的背景, 4 连通), 洞高 >= 块高一半, 洞中心离块中心 <= 块高 8%,
    块宽在块高的 0.5~0.8 倍(8 两个洞, 6 / 9 洞偏上偏下, 4 洞小)。h0 = 0 的高的下中位数。
 8. 边宽: (底色 - 2% 最暗) / 字边附近梯度的 99.5% 分位; 金额、交易成功、名字各量一个, 比值 ewr = 金额 / 交易成功。
+9. (12-18 1223 加) 笔画芯灰度: 数字块 / 负号块腐蚀 2 次后的下中位数 dig_core / mi_core
+   (1223 假图 1264x2780: 数字 0 高 82(真图 77), 负号芯 27 比数字 51 深; 本机 2.3 万张 #333 金额真图负号最多深 7)。
+10. 文件字节: 尾巴里有 "hasContentEdit":true(一加 / OPPO / realme 相册编辑后存的图, 1223 假图就有) -> edit = 1;
+    EXIF UserComment 里的 Oplus_xxx -> ucomm。
+汇总多三档: 0 比 Z 高 2 像素以上(HIGHD / HIGH)、负号比数字深 8 以上(MINUS)、有相册编辑记录(EDIT), 原图拷出来看。
+--skip-csv 上一次普查的 csv: 跳过看过的文件名, 第二次普查只看新的图。
 
 用法(服务器)
 ------------
@@ -330,9 +336,25 @@ def measure(img):
     r["n_dot"] = len(dots)
     if len(dots) == 1:
         r["dot_w"], r["dot_h"] = dots[0][2], dots[0][3]
+    # 笔画芯灰度(12-18 1223: 假图负号 #1B 比数字 #333 深; 真图负号和数字一个颜色): 块掩码腐蚀 2 次(3x3)后的像素,
+    # 剩不到 4 个就只腐蚀 1 次, 再不够用整块; 取下中位数
+    k3 = np.ones((3, 3), np.uint8)
+
+    def core_px(c):
+        x, y, w, h, ar, k = c
+        mk = (lab[y:y + h, x:x + w] == k).astype(np.uint8)
+        e = cv2.erode(mk, k3, iterations=2)
+        if int(e.sum()) < 4:
+            e = cv2.erode(mk, k3)
+        if int(e.sum()) < 2:
+            e = mk
+        return g[y:y + h, x:x + w][e > 0]
+
+    r["dig_core"] = _lowmed_u8(np.concatenate([core_px(c) for c in digits]))
     left = min(cs, key=lambda c: c[0])
     if left[5] not in dset and left[2] > 2 * left[3] and left[3] * 10 < 3 * hmax:
         r["mi_w"], r["mi_h"] = left[2], left[3]
+        r["mi_core"] = _lowmed_u8(core_px(left))
     # 8. 边宽
     ew = _edge_width(g, half, bg)
     r["ew_am"] = round(ew, 4) if ew is not None else ""
@@ -370,7 +392,19 @@ COLS = ["path", "err", "W", "H", "v", "why", "ext", "fsize", "jq", "iphone",
         "lg_a", "lg_b", "lg_x0", "lg_x1", "nm_a", "nm_b", "nm_x0", "nm_x1", "am_a", "am_b", "am_x0", "am_x1",
         "st_a", "st_b", "st_x0", "st_x1", "row_a", "row_b", "row_x0", "D", "up", "nh", "sh", "sw", "st_ink", "gap_pm",
         "bg", "ink", "digit_h", "n_dig", "hmax", "amt_ink", "n0", "h0", "w0", "hs", "ws", "kinds",
-        "n_dot", "dot_w", "dot_h", "mi_w", "mi_h", "ew_am", "ew_st", "ew_nm", "ewr", "sec"]
+        "n_dot", "dot_w", "dot_h", "mi_w", "mi_h", "ew_am", "ew_st", "ew_nm", "ewr",
+        "dig_core", "mi_core", "edit", "ucomm", "sec"]
+
+EDIT_MARK = b'"hasContentEdit":true'      # 一加 / OPPO / realme 相册编辑后存图, 文件尾巴(JPEG FFD9 / PNG IEND 后面)里的记录
+UCOMM = re.compile(rb"[Oo]plus_[0-9]+")   # 同一类手机 EXIF UserComment
+
+
+def file_marks(buf):
+    """buf: 整个文件的字节(np.uint8)。返回 (edit 0/1, UserComment 里的 Oplus_xxx 或 "")"""
+    tail = buf[-16384:].tobytes()
+    head = buf[:65536].tobytes()
+    m = UCOMM.search(head)
+    return int(EDIT_MARK in tail), (m.group(0).decode("ascii") if m else "")
 
 
 def _init_worker():
@@ -381,12 +415,16 @@ def _init_worker():
 def score_one(path):
     t0 = time.time()
     try:
-        img = read_bgr(path)
+        import cv2
+        buf = np.fromfile(path, np.uint8)
+        edit, ucomm = file_marks(buf)
+        img = cv2.imdecode(buf, cv2.IMREAD_COLOR)
         if img is None:
-            return {"path": path, "err": "unreadable"}
+            return {"path": path, "err": "unreadable", "edit": edit, "ucomm": ucomm}
         r = measure(img)
         out = {"path": path, "err": ""}
         out.update({k: r.get(k, "") for k in COLS if k not in ("path", "err", "sec")})
+        out["edit"], out["ucomm"] = edit, ucomm
         ext = os.path.splitext(path)[1].lower()
         out["ext"] = ext
         out["fsize"] = os.path.getsize(path)
@@ -433,8 +471,8 @@ def _crop(path, row, out_png):
     cv2.imencode(".png", c)[1].tofile(out_png)
 
 
-def report(rows, a):
-    """按分辨率汇总 0 高; 把比同分辨率常见值矮 2 像素以上的页面(以及别的几档)拷出来"""
+def report(rows, a, edits=()):
+    """按分辨率汇总 0 高; 把比同分辨率常见值矮 / 高 2 像素以上、负号比数字深、文件里有相册编辑记录的页面(以及别的几档)拷出来"""
     from collections import Counter, defaultdict
     ok = [r for r in rows if not r.get("err") and r.get("v") == 1]
     print()
@@ -481,6 +519,33 @@ def report(rows, a):
     print(f"zero >= 2 px below Z: {len(low)}   of them with D within 2% of the resolution's median D: {len(lowr)}")
     hist = Counter(min(-2, max(-8, t[0])) for t in low)
     print("  by depth:", " ".join(f"{d}:{hist.get(d, 0)}" for d in range(-8, -1)))
+    # 0 比 Z 高 >= 2(12-18 1223: 假图 1264x2780 0 高 82, 同尺寸真图 77)
+    high, highr = [], []
+    for r in zero:
+        k = (int(r["W"]), int(r["H"]))
+        if k not in table:
+            continue
+        Z, Dm, _, _ = table[k]
+        h0 = int(r["h0"])
+        if h0 >= Z + 2:
+            rel_d = int(r["D"]) / Dm
+            high.append((h0 - Z, rel_d, r))
+            if abs(rel_d - 1) <= 0.02:
+                highr.append(r)
+    print(f"zero >= 2 px above Z: {len(high)}   of them with D within 2% of the resolution's median D: {len(highr)}")
+    hist = Counter(min(8, t[0]) for t in high)
+    print("  by height:", " ".join(f"+{d}:{hist.get(d, 0)}" for d in range(2, 9)))
+    # 负号芯 - 数字芯(#333 金额): 真图 0 左右, 1223 假图 -24
+    mm = [(int(r["mi_core"]) - int(r["dig_core"]), r) for r in ok
+          if _num(r.get("mi_core")) is not None and _num(r.get("dig_core")) is not None and 38 <= int(r["dig_core"]) <= 64]
+    hm = Counter(max(-30, min(30, d)) for d, _ in mm)
+    print(f"minus core - digit core on #333 amounts ({len(mm)} pages):", " ".join(f"{d}:{c}" for d, c in sorted(hm.items())))
+    mdark = sorted([t for t in mm if t[0] <= -8], key=lambda t: t[0])
+    print(f"  minus darker than digits by >= 8: {len(mdark)}   by >= 12: {sum(1 for t in mdark if t[0] <= -12)}")
+    # 相册编辑记录
+    edits = list(edits)
+    print(f"gallery edit record (hasContentEdit) in file: {len(edits)}   of them 账单详情 measured: "
+          f"{sum(1 for r in edits if str(r.get('v')) == '1')}")
     # 糊: ewr
     ev = sorted(_num(r.get("ewr")) for r in ok if _num(r.get("ewr")) is not None)
     if ev:
@@ -502,9 +567,14 @@ def report(rows, a):
         hi = sorted([r for r in ok if _num(r.get("ewr")) is not None and _num(r.get("ewr")) >= 1.03],
                     key=lambda r: -_num(r["ewr"]))
         samp = [r for r in zero if zlib.crc32(os.path.basename(r["path"]).encode("utf-8")) % 400 == 0]
+        highr_ids = {id(r) for r in highr}
+        hsrt = sorted(high, key=lambda t: -t[0])
+        highs = [("HIGHD", r) for d, rel, r in hsrt if id(r) in highr_ids] + \
+            [("HIGH", r) for d, rel, r in hsrt if id(r) not in highr_ids]
         cap = a.max_originals
-        picks = lowd[:cap * 5 // 10] + lowo[:cap * 2 // 10] + [("BLUR", r) for r in hi[:cap * 15 // 100]] + \
-            [("SAMPLE", r) for r in samp[:cap * 15 // 100]]
+        picks = lowd[:cap * 3 // 10] + lowo[:cap // 10] + highs[:cap * 2 // 10] + \
+            [("MINUS", r) for d, r in mdark[:cap // 10]] + [("EDIT", r) for r in edits[:cap // 10]] + \
+            [("BLUR", r) for r in hi[:cap // 10]] + [("SAMPLE", r) for r in samp[:cap // 10]]
         n_cp = 0
         seen = set()
         for tag, r in picks:
@@ -513,15 +583,15 @@ def report(rows, a):
             if r["path"] in seen:
                 continue
             seen.add(r["path"])
-            k = (int(r["W"]), int(r["H"]))
+            k = (int(_num(r.get("W")) or 0), int(_num(r.get("H")) or 0))
             Z = table.get(k, (0,))[0]
             name = os.path.basename(r["path"])
-            pre = f"{tag}_{r['W']}x{r['H']}_h{r.get('h0', '')}_Z{Z}_D{r['D']}_"
+            pre = f"{tag}_{r.get('W', '')}x{r.get('H', '')}_h{r.get('h0', '')}_Z{Z}_D{r.get('D', '')}_"
             try:
                 d = os.path.join(a.originals, tag)
                 os.makedirs(d, exist_ok=True)
                 shutil.copy2(r["path"], os.path.join(d, pre + name))
-                if a.crops:
+                if a.crops and _num(r.get("nm_a")) is not None and _num(r.get("st_b")) is not None:
                     _crop(r["path"], r, os.path.join(a.crops, tag, pre + os.path.splitext(name)[0] + ".png"))
                 n_cp += 1
             except OSError as e:
@@ -538,12 +608,22 @@ def scan(a):
     rng.shuffle(paths)
     if a.sample:
         paths = paths[:a.sample]
+    if a.skip_csv:
+        done = set()
+        for f in a.skip_csv:
+            with open(f, encoding="utf-8-sig", newline="") as fi:
+                for row in csv.DictReader(fi):
+                    done.add(os.path.basename(row["path"]).lower())
+        before = len(paths)
+        paths = [p for p in paths if os.path.basename(p).lower() not in done]
+        print(f"skip {before - len(paths)} already scanned in {', '.join(a.skip_csv)}", flush=True)
     print(f"images found {n_all}, since {a.since or '-'}: {len(paths)} to check", flush=True)
     from multiprocessing import Pool
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     t0 = time.time()
     n = err = meas = 0
     rows = []
+    edits = []
     stopped = False
     block = max(256, a.workers * 64)
     with Pool(a.workers, initializer=_init_worker) as pool, open(a.out, "w", encoding="utf-8-sig", newline="") as fo:
@@ -556,19 +636,21 @@ def scan(a):
             for r in pool.imap_unordered(score_one, paths[i:i + block], chunksize=8):
                 w.writerow(r)
                 n += 1
+                if r.get("edit") == 1:
+                    edits.append({k: r.get(k, "") for k in ("path", "W", "H", "v", "D", "nm_a", "st_b", "h0", "ucomm")})
                 if r.get("err"):
                     err += 1
                     continue
                 if r.get("v") == 1:
                     meas += 1
                     rows.append({k: r.get(k, "") for k in ("path", "W", "H", "v", "D", "nh", "sh", "sw", "nm_a", "st_b",
-                                                           "h0", "digit_h", "ewr", "jq")})
+                                                           "h0", "digit_h", "ewr", "jq", "dig_core", "mi_core")})
             fo.flush()
             el = time.time() - t0
             print(f"{n} / {len(paths)}  {n / max(el, 1e-9):.2f} pages/s  measured {meas}  err {err}", flush=True)
     print()
     print(f"pages {n}  errors {err}  measured {meas}" + ("  STOPPED BY --max-minutes" if stopped else ""))
-    report(rows, a)
+    report(rows, a, edits)
     print(f"AMTS_SCAN_DONE pages={n} minutes={(time.time() - t0) / 60:.1f}")
 
 
@@ -586,6 +668,8 @@ def main():
     ap.add_argument("--crops", default="")
     ap.add_argument("--originals", default="")
     ap.add_argument("--max-originals", type=int, default=700)
+    ap.add_argument("--skip-csv", action="append", default=[],
+                    help="以前普查的 csv(path 列): 这些文件名跳过, 只看没看过的图")
     a = ap.parse_args()
     if a.scan:
         if not a.out:
@@ -598,9 +682,11 @@ def main():
             print("UNREADABLE", p)
             continue
         r = measure(img)
+        edit, ucomm = file_marks(np.fromfile(p, np.uint8))
         print(r["W"], r["H"], r["v"], "h0", r.get("h0", ""), "n0", r.get("n0", ""), "digit", r.get("digit_h", ""),
               "D", r.get("D", ""), "nh", r.get("nh", ""), "sh", r.get("sh", ""), "ewr", r.get("ewr", ""),
-              "kinds", r.get("kinds", ""), r["why"], os.path.basename(p))
+              "kinds", r.get("kinds", ""), "dig_core", r.get("dig_core", ""), "mi_core", r.get("mi_core", ""),
+              "edit", edit, ucomm, r["why"], os.path.basename(p))
 
 
 if __name__ == "__main__":
