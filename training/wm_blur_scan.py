@@ -322,10 +322,12 @@ def measure_img(bgr, path=""):
     vals = layer[ys, xs].astype(np.float64)
     s = np.bincount(idx, vals, tx * ty)
     n = np.bincount(idx, None, tx * ty)
-    out["ntile"] = round(float(len(vals)) / (tx * ty), 2)
+    ntile = float(len(vals)) / (tx * ty)
+    out["ntile"] = round(ntile, 2)
     empty = n == 0
     out["empty"] = round(float(empty.mean()), 4)
-    if out["ntile"] < MIN_TILES or empty.mean() > 0.01:
+    # 门槛用没四舍五入的值(和 C# 一样)
+    if ntile < MIN_TILES or int(empty.sum()) * 100 > tx * ty:
         out["why"] = "格子叠得太少"
         return out
     A = np.where(empty, 0.0, s / np.maximum(n, 1))
@@ -338,7 +340,8 @@ def measure_img(bgr, path=""):
     # ---- 3. 像不像支付宝水印
     t96 = _unit(cv2.resize(A.astype(np.float32), (NREF, NREF), interpolation=cv2.INTER_AREA).astype(np.float64))
     cs = [_xcorr_max(r, t96) for r in _REFS]
-    out["corr"] = round(max(cs), 4)
+    corr = max(cs)
+    out["corr"] = round(corr, 4)
     out["corr0"] = round(cs[0], 4)
     # ---- 4. 水印边宽 / 字边宽
     gx = (np.roll(A, -1, 1) - np.roll(A, 1, 1)) / 2
@@ -369,18 +372,19 @@ def measure_img(bgr, path=""):
             out["per_cw"] = round(Px / out["cw"], 4)
             out["edge"] = int(cc[0] <= 2) + int(cc[-1] >= W - 3)
     out["_A"] = A
-    if out["corr"] < CORR_MIN or amp < AMP_MIN:
+    if corr < CORR_MIN or amp < AMP_MIN:
         out["why"] = "平均格子不像支付宝水印"
         return out
     out["found"] = 1
     if ratio >= RATIO_SUSP and ew >= EW_SUSP:
         out["v"] = 2
-        out["reason"] = f"水印比字糊: 水印边宽 {ew:.2f} 像素 / 字边宽 {tw:.2f} = {ratio:.2f} >= {RATIO_SUSP}"
+        out["reason"] = (f"可疑: 水印模糊, 水印边宽 {ew:.2f} 像素, 字边宽 {tw:.2f} 像素, 比值 {ratio:.2f}"
+                         f"(真图一般 1 左右, >= {RATIO_SUSP} 判可疑)")
     elif ratio <= RATIO_OK:
         out["v"] = 1
-        out["reason"] = f"水印清楚: 比值 {ratio:.2f}"
+        out["reason"] = f"正常: 水印清楚, 水印边宽 / 字边宽 = {ratio:.2f}"
     else:
-        out["reason"] = f"比值 {ratio:.2f} 在中间, 不判"
+        out["reason"] = f"水印边宽 / 字边宽 = {ratio:.2f}, 在 {RATIO_OK} 和 {RATIO_SUSP} 之间, 不判"
     return out
 
 
@@ -520,6 +524,13 @@ def scan(a):
     n_all = len(paths)
     if a.since:
         paths = [p for p in paths if (UPLOAD_DAY.search(os.path.basename(p)) or [None, ""])[1] >= a.since]
+    for sc in a.skip_csv:
+        # 上一轮普查已经跑过的图(按文件名)不再跑
+        with open(sc, encoding="utf-8-sig", newline="") as f:
+            done = {os.path.basename(r["path"]).lower() for r in csv.DictReader(f)}
+        before = len(paths)
+        paths = [p for p in paths if os.path.basename(p).lower() not in done]
+        print(f"skip {before - len(paths):,} already scanned in {sc} ({len(done):,} rows)", flush=True)
     rng = random.Random(a.seed)
     rng.shuffle(paths)
     if a.sample:
@@ -575,6 +586,7 @@ def main():
     ap.add_argument("--originals", default="")
     ap.add_argument("--max-originals", type=int, default=600)
     ap.add_argument("--orig-ratio", type=float, default=1.9)
+    ap.add_argument("--skip-csv", action="append", default=[], help="上一轮普查的 csv, 里面的图不再跑(可给多次)")
     a = ap.parse_args()
     _init_refs()
     if a.scan:
