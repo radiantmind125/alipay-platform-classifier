@@ -110,12 +110,12 @@ namespace Ssp.AmountSizeTest
             if (outCsv != null)
             {
                 using var o = new StreamWriter(outCsv, false, new UTF8Encoding(true));
-                o.WriteLine("path,err,W,H,v,reason,found,Z,Lm,Dm,L,D,n0,h0");
+                o.WriteLine("path,err,W,H,v,reason,found,Z,Lm,Dm,L,D,n0,h0,dig_core,mi_h,mi_core");
                 foreach (var (path, err, w, h, r) in all)
                     o.WriteLine(string.Join(",", Csv(path), Csv(err), w, h, (int)r.Verdict, Csv(r.Reason), r.Found ? "1" : "",
                         N(r.NormalZero), N(r.NormalLogo), N(r.NormalStack), N(r.Logo), N(r.Stack),
                         r.ZeroHeight > 0 || r.ZeroCount > 0 ? r.ZeroCount.ToString() : (r.Reason.Contains("没有 0") ? "0" : ""),
-                        N(r.ZeroHeight)));
+                        N(r.ZeroHeight), M(r.DigitCore), M(r.MinusHeight), M(r.MinusCore)));
                 Console.WriteLine($"csv -> {outCsv}");
             }
             return 0;
@@ -123,6 +123,9 @@ namespace Ssp.AmountSizeTest
 
         /// <summary>没量到(0)的格子留空, 和 Python 一样</summary>
         static string N(int v) => v <= 0 ? "" : v.ToString();
+
+        /// <summary>-1 = 没量到, 留空(0 是量到的值)</summary>
+        static string M(int v) => v < 0 ? "" : v.ToString();
 
         static string Csv(string s) => s.Contains(',') || s.Contains('"') ? "\"" + s.Replace("\"", "\"\"") + "\"" : s;
     }

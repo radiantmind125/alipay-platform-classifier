@@ -10,7 +10,7 @@ namespace Ssp
     {
         CannotDetermine = 0,   // 判不了, 走正常流程
         Ok = 1,
-        Suspicious = 2,        // 金额字号比同尺寸真图小
+        Suspicious = 2,        // 金额字号比同尺寸真图小 / 大, 或负号比数字深
     }
 
     public sealed class AmountSizeResult
@@ -24,34 +24,45 @@ namespace Ssp
         public int Stack;                // 本页 名字底到交易成功底
         public int ZeroCount;            // 金额里认出来的 0 的个数
         public int ZeroHeight;           // 金额里 0 的高(下中位数), 没有 0 时为 0
+        public int DigitCore = -1;       // 数字笔画芯灰度(下中位数): 支付宝 #333 = 51; 没量到 -1
+        public int MinusHeight = -1;     // 负号高(像素); 没有负号 -1
+        public int MinusCore = -1;       // 负号笔画芯灰度; 没量(没有负号 / 负号太矮) -1
         public string Reason = "";
     }
 
     /// <summary>
-    /// 白图(支付宝 账单详情)金额字号检查(2026-12-18, 经理 1221 / 1222: 假图的金额字小一些, 字号还会变)。
+    /// 白图(支付宝 账单详情)金额字号 / 负号颜色检查(2026-12-18, 经理 1221 / 1222 / 1223: 假图金额字体不对, 字号会变)。
     ///
     /// 12-18 的 3 张假图(1272x2800, JPEG 质量 80, 转到银行卡): 名字、交易成功、下面每一行都是真图原样, 只有金额是用
     /// 支付宝自己的数字字体重打的, 字号小了, 每张还不一样(金额里 0 的高 72 / 74 / 69 像素, 同尺寸真图 78)。
+    /// 1223(1264x2780): 金额字号反而大了(0 高 82, 同尺寸真图 77, logo、名字底到交易成功底都是标准大小),
+    /// 负号笔画灰度 27 比数字 51(#333)深。
     ///
     /// 为什么能判: 安卓上支付宝金额字号按 dp 定, 同一个分辨率、同一个显示大小, 金额里 0 的高是定值, 换系统字号(名字、
     /// 交易成功变大变小)金额不变; 改"显示大小"整页一起缩放, logo 也跟着缩放。苹果更大 / 更小字体时金额和名字一起变,
-    /// logo 不变。所以只在 logo 是这个分辨率的标准大小时判, 再要求金额同时比
-    ///   (1) 这个尺寸真图的 0 高 Z 矮 &gt;= 2 像素、并且 &gt;= 4%;
-    ///   (2) 按本页 名字底到交易成功底 D 折算, 也比真图矮 &gt;= 4%(苹果改小字体时名字、交易成功也小, D 也小, 不判)。
+    /// logo 不变。所以只在 logo 是这个分辨率的标准大小时判:
+    ///   偏小 = 金额同时比 (1) 这个尺寸真图的 0 高 Z 矮 &gt;= 2 像素、并且 &gt;= 4%;
+    ///                     (2) 按本页 名字底到交易成功底 D 折算, 也比真图矮 &gt;= 4%(苹果改小字体时 D 也小, 不判)。
+    ///   偏大 = 0 比 Z 高 &gt;= 3 像素、并且 &gt;= 4%, 而且 D 在真图 Dm 的 98%~102%(苹果更大字体时 D 也大, 不判)。
     /// 只量金额里的 0: 0 上下都是圆的, 比 1 / 4 / 7 高 2 像素左右。
+    /// 负号颜色不用尺寸表: 支付宝负号和数字同一个颜色 #333(真图负号最多比数字深 7, JPEG 质量 40、缩到一半也一样)。
     ///
     /// 做法(和 training/amount_size_check.py 一步一步对应, 改一边要同步改另一边):
-    ///  1. 整屏竖截图: W &gt;= 300, H &gt;= 1.6W。分辨率不在表里不判。
+    ///  1. 整屏竖截图: W &gt;= 300, H &gt;= 1.6W。
     ///  2. 行带(和 WhiteDotCheck 一样): 墨 = min(B,G,R) &lt; 200, 只看 0.04W~0.96W、上面 0.6H, 每行 &gt;= 2 个墨点算有字,
     ///     缝 &lt;= max(2, W/250) 的合并。
     ///  3. 找金额(和 WhiteDotCheck 第 3 步一样): logo / 名字 / 金额 / 交易成功 / 第一行。
-    ///  4. 名字、交易成功 是 #333 深灰字(和 WhiteDotCheck 第 4 步一样)。
-    ///  5. logo 大小 L = max(logo 行带高, 宽), 要在表里标准大小的 98%~102%, 不然不判。
-    ///  6. 金额裁块(四周扩 max(3, 行高/4))转灰度; 底色 = 一圈边的下中位数, 墨 = 2% 分位, C = 底色 - 墨 &lt; 60 不判;
+    ///  4. 名字、交易成功 是 #333 深灰字(和 WhiteDotCheck 第 4 步一样)。L = max(logo 行带高, 宽), D = 交易成功底 - 名字底。
+    ///  5. 金额裁块(四周扩 max(3, 行高/4))转灰度; 底色 = 一圈边的下中位数, 墨 = 2% 分位, C = 底色 - 墨 &lt; 60 不判;
     ///     v = clamp(底色 - 灰度, 0, C); v * 2 &gt;= C 做 8 连通块(面积 &gt;= 2); 数字 = 高 * 4 &gt;= 3 * 最高块 且 宽 * 2 &lt; 3 * 高。
-    ///  7. 0: 数字块外接框里, 不是这个块的像素做 4 连通块, 不碰框边的是洞; 正好一个洞, 洞高 * 2 &gt;= 块高,
+    ///  6. 负号颜色: 笔画芯 = 块掩码(外接框里)3x3 腐蚀 2 次后的像素(剩不到 4 个只腐蚀 1 次, 再不到 2 个用整块)。
+    ///     数字芯 = 所有数字块芯像素灰度的下中位数。负号 = 最左边的块, 不是数字, 宽 &gt; 2 * 高, 高 * 10 &lt; 3 * 最高块;
+    ///     高 &gt;= 4 才量, 负号芯 = 它芯像素的下中位数。数字芯在 38~64 且 负号芯 + 12 &lt;= 数字芯 -&gt; 可疑(不看尺寸表)。
+    ///  7. 分辨率不在表里, 字号不判。logo 要在表里标准大小的 98%~102%, 不然不判。
+    ///  8. 0: 数字块外接框里, 不是这个块的像素做 4 连通块, 不碰框边的是洞; 正好一个洞, 洞高 * 2 &gt;= 块高,
     ///     |洞上沿 * 2 + 洞高 - 块高| * 100 &lt;= 16 * 块高, 块宽在块高的 50%~80%。h0 = 0 的高的下中位数; 没有 0 不判。
-    ///  8. 可疑 = h0 + 2 &lt;= Z 且 h0 * 100 &lt;= 96 * Z 且 h0 * Dm * 100 &lt;= 96 * Z * D。
+    ///  9. 偏小 = h0 + 2 &lt;= Z 且 h0 * 100 &lt;= 96 * Z 且 h0 * Dm * 100 &lt;= 96 * Z * D;
+    ///     偏大 = h0 &gt;= Z + 3 且 h0 * 100 &gt;= 104 * Z 且 |D - Dm| * 100 &lt;= 2 * Dm。
     ///
     /// ★ 传上传的原图(不要先缩小): 尺寸表按原图分辨率查, 缩过的图不在表里, 返回 0。
     /// 只读入参, 无静态可变状态, 可多线程调用。从文件读图请用 ImreadModes.Color。
@@ -64,8 +75,20 @@ namespace Ssp
         public const int SmallPercent = 96;
         /// <summary>按 名字底到交易成功底 折算也要矮: h0 * Dm * 100 &lt;= 这个值 * Z * D。</summary>
         public const int RelativePercent = 96;
+        /// <summary>0 比真图高这么多像素以上才算大。</summary>
+        public const int BigPixels = 3;
+        /// <summary>并且 h0 * 100 &gt;= 这个值 * Z。</summary>
+        public const int BigPercent = 104;
+        /// <summary>判偏大时 名字底到交易成功底 要在真图的 (100 - 这个值)% ~ (100 + 这个值)%。</summary>
+        public const int StackTolerancePercent = 2;
         /// <summary>logo 要在标准大小的 (100 - 这个值)% ~ (100 + 这个值)%。</summary>
         public const int LogoTolerancePercent = 2;
+        /// <summary>负号笔画芯 + 这个值 &lt;= 数字笔画芯 判可疑。</summary>
+        public const int MinusDarker = 12;
+        /// <summary>负号高这么多像素以上才量颜色。</summary>
+        public const int MinusMinHeight = 4;
+        /// <summary>数字笔画芯在这个范围(#333 = 51)才看负号。</summary>
+        public const int CoreLow = 38, CoreHigh = 64;
 
         const int Ink = 200;
         const int Dark = 160;
@@ -166,13 +189,35 @@ namespace Ssp
             return cnt == 1;
         }
 
+        /// <summary>块的笔画芯像素灰度加进直方图: 外接框里的块掩码 3x3 腐蚀 2 次, 剩不到 4 个只腐蚀 1 次, 再不到 2 个用整块</summary>
+        static void AddCore(byte[] g8, int[] lab, int stride, Comp c, long[] hist, ref long n)
+        {
+            var bb = new byte[c.W * c.H];
+            for (int y = 0; y < c.H; y++)
+                for (int x = 0; x < c.W; x++)
+                    bb[y * c.W + x] = (byte)(lab[(long)(c.Y + y) * stride + c.X + x] == c.Label ? 1 : 0);
+            using var mk = new Mat(c.H, c.W, MatType.CV_8UC1);
+            System.Runtime.InteropServices.Marshal.Copy(bb, 0, mk.Data, bb.Length);
+            using var k3 = new Mat(3, 3, MatType.CV_8UC1, Scalar.All(1));
+            using var e = new Mat();
+            Cv2.Erode(mk, e, k3, null, 2);
+            if (Cv2.CountNonZero(e) < 4) Cv2.Erode(mk, e, k3, null, 1);
+            byte[] eb;
+            if (Cv2.CountNonZero(e) < 2) eb = bb;
+            else
+            {
+                eb = new byte[bb.Length];
+                System.Runtime.InteropServices.Marshal.Copy(e.Data, eb, 0, eb.Length);     // 新分配的 Mat, 连续
+            }
+            for (int y = 0; y < c.H; y++)
+                for (int x = 0; x < c.W; x++)
+                    if (eb[y * c.W + x] != 0) { hist[g8[(long)(c.Y + y) * stride + c.X + x]]++; n++; }
+        }
+
         static AmountSizeResult Run(Mat bgr, AmountSizeResult res)
         {
             int W = bgr.Width, H = bgr.Height;
             if (W < 300 || H * 10 < 16 * W) { res.Reason = "不是整屏竖截图"; return res; }
-            if (!Table.TryGetValue((W, H), out var ent)) { res.Reason = $"{W}x{H} 不在真图尺寸表里, 不判"; return res; }
-            int Z = ent.Z, Lm = ent.L, Dm = ent.D;
-            res.NormalZero = Z; res.NormalLogo = Lm; res.NormalStack = Dm;
             int yz = H * 60 / 100;
             int xa = W * 4 / 100, xz = W * 96 / 100;
             var px = new byte[(long)W * yz * 3];
@@ -281,16 +326,11 @@ namespace Ssp
                 res.Reason = "名字或交易成功不是 #333 深灰字(不像支付宝账单详情), 不判"; return res;
             }
 
-            // 5. logo 大小
             int L = Math.Max(LG.B - LG.A, LG.X1 - LG.X0);
             int D = S.B - N.B;
             res.Logo = L; res.Stack = D;
-            if (L * 100 < (100 - LogoTolerancePercent) * Lm || L * 100 > (100 + LogoTolerancePercent) * Lm)
-            {
-                res.Reason = $"logo {L} 像素不是这个尺寸的标准大小 {Lm}(改了显示大小, 或 logo 不是圆形银行 logo), 不判"; return res;
-            }
 
-            // 6. 金额裁块
+            // 5. 金额裁块
             int pad = Math.Max(3, (A.B - A.A) / 4);
             int ya = Math.Max(0, A.A - pad), yb = Math.Min(H, A.B + pad);
             int cxa = Math.Max(0, A.X0 - pad), cxb = Math.Min(W, A.X1 + pad);
@@ -348,7 +388,48 @@ namespace Ssp
             foreach (var c in cs) if (c.H * 4 >= 3 * hmax && c.W * 2 < 3 * c.H) digits.Add(c);
             if (digits.Count < 2) { res.Reason = "数字不够两个"; return res; }
 
-            // 7. 0
+            // 6. 负号颜色(不看尺寸表)
+            int digCore;
+            {
+                var hd = new long[256];
+                long nd = 0;
+                foreach (var c in digits) AddCore(g8, labA, cw, c, hd, ref nd);
+                digCore = Kth(hd, (nd + 1) / 2 - 1);
+            }
+            res.DigitCore = digCore;
+            var left = cs[0];
+            foreach (var c in cs) if (c.X < left.X) left = c;
+            bool leftIsDigit = false;
+            foreach (var c in digits) if (c.Label == left.Label) { leftIsDigit = true; break; }
+            if (!leftIsDigit && left.W > 2 * left.H && left.H * 10 < 3 * hmax)
+            {
+                res.MinusHeight = left.H;
+                if (left.H >= MinusMinHeight)
+                {
+                    var hm = new long[256];
+                    long nm = 0;
+                    AddCore(g8, labA, cw, left, hm, ref nm);
+                    res.MinusCore = Kth(hm, (nm + 1) / 2 - 1);
+                }
+            }
+            if (res.MinusCore >= 0 && CoreLow <= digCore && digCore <= CoreHigh && res.MinusCore + MinusDarker <= digCore)
+            {
+                res.Verdict = AmountSizeVerdict.Suspicious;
+                res.Reason = $"可疑: 负号比数字深, 负号笔画灰度 {res.MinusCore}, 数字 {digCore}" +
+                             $"(支付宝负号和数字是同一个颜色 #333, 深 >= {MinusDarker} 判可疑)";
+                return res;
+            }
+
+            // 7. 尺寸表 + logo
+            if (!Table.TryGetValue((W, H), out var ent)) { res.Reason = $"{W}x{H} 不在真图尺寸表里, 字号不判"; return res; }
+            int Z = ent.Z, Lm = ent.L, Dm = ent.D;
+            res.NormalZero = Z; res.NormalLogo = Lm; res.NormalStack = Dm;
+            if (L * 100 < (100 - LogoTolerancePercent) * Lm || L * 100 > (100 + LogoTolerancePercent) * Lm)
+            {
+                res.Reason = $"logo {L} 像素不是这个尺寸的标准大小 {Lm}(改了显示大小, 或 logo 不是圆形银行 logo), 字号不判"; return res;
+            }
+
+            // 8. 0
             var zs = new List<int>();
             foreach (var c in digits)
             {
@@ -357,17 +438,25 @@ namespace Ssp
                 if (hh * 2 >= c.H && Math.Abs(2 * hy + hh - c.H) * 100 <= 16 * c.H) zs.Add(c.H);
             }
             res.ZeroCount = zs.Count;
-            if (zs.Count == 0) { res.Reason = "金额里没有 0, 不判"; return res; }
+            if (zs.Count == 0) { res.Reason = "金额里没有 0, 字号不判"; return res; }
             int h0 = LowMedian(zs);
             res.ZeroHeight = h0;
 
-            // 8. 判
+            // 9. 判
             bool small = h0 + SmallPixels <= Z && h0 * 100 <= SmallPercent * Z;
             bool rel = (long)h0 * Dm * 100 <= (long)RelativePercent * Z * D;
+            bool big = h0 >= Z + BigPixels && h0 * 100 >= BigPercent * Z;
+            bool stackOk = Math.Abs(D - Dm) * 100 <= StackTolerancePercent * Dm;
             if (small && rel)
             {
                 res.Verdict = AmountSizeVerdict.Suspicious;
                 res.Reason = $"可疑: 金额字号偏小, 金额里 0 高 {h0} 像素, 这个尺寸({W}x{H})的真图是 {Z} 像素" +
+                             $"(logo {L} 是标准大小, 名字底到交易成功底 {D} 像素, 真图常见 {Dm})";
+            }
+            else if (big && stackOk)
+            {
+                res.Verdict = AmountSizeVerdict.Suspicious;
+                res.Reason = $"可疑: 金额字号偏大, 金额里 0 高 {h0} 像素, 这个尺寸({W}x{H})的真图是 {Z} 像素" +
                              $"(logo {L} 是标准大小, 名字底到交易成功底 {D} 像素, 真图常见 {Dm})";
             }
             else
