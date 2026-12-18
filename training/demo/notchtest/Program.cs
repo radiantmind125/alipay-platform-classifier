@@ -93,7 +93,7 @@ namespace Ssp.NotchTest
             if (outCsv != null)
             {
                 var sb = new StringBuilder();
-                sb.AppendLine("name,path,W,H,v,measured,gap,gap_w,d_ac,dac_nh,dac_w,notch_h,apex,body,ac,tb,slope,resid,bg,bubble,n_cand,pitch,top_p,pinyin_checked,reason");
+                sb.AppendLine("name,path,W,H,v,measured,gap,gap_w,d_ac,dac_nh,dac_w,notch_h,apex,body,ac,tb,slope,resid,bg,bubble,n_cand,pitch,top_p,ar_dirt,arp_dirt,pinyin_checked,reason");
                 foreach (var (path, w, h, r) in list)
                 {
                     sb.Append(Path.GetFileName(path)).Append(",\"").Append(path.Replace("\"", "\"\"")).Append("\",").Append(w).Append(',').Append(h).Append(',').Append((int)r.Verdict).Append(',')
@@ -105,6 +105,7 @@ namespace Ssp.NotchTest
                     else
                         sb.Append(",,,,,,,,,,,,,,");
                     sb.Append(',').Append(r.PitchMeasured ? R(r.Pitch) : "").Append(',').Append(r.PitchMeasured ? R(r.TopToPitch) : "");
+                    sb.Append(',').Append(r.Measured ? R(r.ArrowDirt) : "").Append(',').Append(r.Measured && r.PrevArrowDirt >= 0 ? R(r.PrevArrowDirt) : "");
                     sb.Append(',').Append(r.PinyinChecked ? 1 : 0).Append(',').Append('"').Append(r.Reason.Replace("\"", "\"\"")).Append('"').AppendLine();
                 }
                 File.WriteAllText(outCsv, sb.ToString(), new UTF8Encoding(true));

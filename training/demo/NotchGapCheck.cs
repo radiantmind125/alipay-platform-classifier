@@ -36,6 +36,8 @@ namespace Ssp
         public bool PitchMeasured;       // 量到了行距(上一行的 &gt; 箭头), 下面两项才有意义
         public double Pitch;             // 行距: 上一行(账单分类)&gt; 箭头中心到 标签 &gt; 箭头中心, 像素
         public double TopToPitch;        // (气泡顶 - 标签 &gt; 箭头中心) / 行距
+        public double ArrowDirt;         // 标签 &gt; 箭头左右两条空白里比底色暗的像素占比(&gt; ArrowDirtMax 就不量, 见 ArrowDirtMax)
+        public double PrevArrowDirt = -1;    // 上一行 &gt; 箭头的同一个占比(-1 = 没量上一行); &gt; ArrowDirtMax 就不用行距
         public int RowY, RowHeight, TextLeft, TextRight, ArrowRight;
         public int Candidates;           // 量到的行数(一般 1)
         public bool PinyinChecked;       // 跑过拼音检查(只在要判可疑时才跑)
@@ -64,6 +66,10 @@ namespace Ssp
     ///   2026-12-16 起: 尖角边很直(拟合残差 &lt;= CleanResidMax)时第一条放宽到 &gt;= GapWidthMinClean(0.009)。
     ///   (1080x2388 安卓假图 CH2132916850881904640 字底到尖角 0.0098 W 差一点没过 0.0105, 判了 0; 箭头那两条 0.79 / 0.025 远超真图。
     ///    两半普查真图多判 0 张、111 老假图 221 张变 500 多张; 本机真图压缩缩放 22 万种 0 张, 压坏的尖角残差都 &gt;= 0.83。)
+    ///   2026-12-18 起: 放宽那段要尖角是支付宝原样画的: 残差 &lt;= CleanResidMax(0.3, 原来 0.6)并且 |每行加宽 - 2| &lt;= CleanSlopeTol(0.01)。
+    ///   (服务器普查: 1408x3104 安卓真图 5 张字底到尖角 0.0090~0.0098 W, 箭头两条也差一点过线, 最近一张只差 0.1 像素;
+    ///    它们残差 0.40~0.88、每行加宽 2.020 / 1.994 / 2.085 / 2.031 / 2.035。放宽那段的老假图 266 张残差 0~0.07、
+    ///    每行加宽 1.997~2.002, 一张不少; 12-16 假图截图(缩放过)0.13 / 1.994。)
     ///
     /// 服务器 2026-12-04 普查(11-04~11-20 白图随机 425,984 张, 量到 122,756 张):
     ///   随机真图: 字底到尖角最大 0.0093 W; 箭头中心到尖角最大 0.724 个尖角高、0.0243 W。
@@ -94,6 +100,12 @@ namespace Ssp
     ///   实验室复测: 本机真图 4,358 张 x 19 种压缩缩放、696 张 x 140 种狠处理, 第二种判法 0 张判可疑;
     ///   1218 假图 19 种里 18 种判可疑(JPEG 40 判不了)。
     ///
+    /// 箭头旁边有东西盖着(2026-12-18 服务器普查加的): 1280x2772 安卓真图上有个浮窗 "Pay" 小球(半透明灰圆), 盖住了
+    ///   账单分类 和 标签 两个 &gt; 箭头, 灰底比白底暗 13 也算进了箭头墨迹, 两个箭头中心都被拉偏, 行距 136 量成 127.5,
+    ///   第二种判法误判了这个人的 4 张。所以先看箭头左右两条本该是白底的空白(字和 &gt; 之间、&gt; 右边半个行高),
+    ///   比底色暗 ArrowInk 以上的像素占比 &gt; ArrowDirtMax: 标签 那个箭头就整行不量(判不了), 上一行那个就不用行距。
+    ///   普查小图 5,758 张(真图 + 469 张老假图)最大 0.011, 本机整页 4,450 张最大 0.004, 那 4 张 0.70。
+    ///
     /// 和 training/notch_scan.py 逐步对应, 改一边要同步改另一边。为了逐位一样, 灰度用 double, 3x3 模糊自己算,
     /// 直线拟合顺序求和, 去残差最大的 20% 用稳定排序。
     /// 只读入参, 无静态可变状态, 可多线程调用。从文件读图请用 ImreadModes.Color。
@@ -110,8 +122,10 @@ namespace Ssp
         public const double GapFirm = 1.0, ArrowFirm = 0.5;
         /// <summary>尖角边很直(拟合残差 &lt;= CleanResidMax)时, (字底到尖角 - GapFirm) / 页面宽 放宽到 &gt;= 它(箭头那两条不变)。</summary>
         public const double GapWidthMinClean = 0.009;
-        /// <summary>放宽字底那条时要求的最大拟合残差(图没被压坏)。</summary>
-        public const double CleanResidMax = 0.6;
+        /// <summary>放宽字底那条时要求的最大拟合残差(尖角是原样画的, 图没被压坏)。</summary>
+        public const double CleanResidMax = 0.3;
+        /// <summary>放宽字底那条时还要 |每行加宽 - 2| &lt;= 它(支付宝原样画的 45 度尖角)。</summary>
+        public const double CleanSlopeTol = 0.01;
         /// <summary>尖角高小于这个像素数不判: 图被缩小过。</summary>
         public const double MinNotchHeight = 14;
         /// <summary>尖角高 / 页面宽 要在这个范围, 不然不像 为您推荐 气泡。</summary>
@@ -126,6 +140,8 @@ namespace Ssp
         public const double PitchFirm = 1.0;
         /// <summary>行距 / 页面宽 要在这个范围, 不然上一行不是紧挨着的 账单分类, 第二种判法不用。</summary>
         public const double PitchWidthLo = 0.075, PitchWidthHi = 0.13;
+        /// <summary>&gt; 箭头左右两条空白里比底色暗 ArrowInk 以上的像素占比 &gt; 它, 就当有东西盖着, 箭头中心量不准。</summary>
+        public const double ArrowDirtMax = 0.10;
 
         const int InkGray = 215, InkSat = 60;       // 字和箭头(含灰字): 灰度 &lt; 215 且饱和度 &lt; 60
         const int DarkGray = 110;                   // 左边黑字标签: 灰度 &lt; 110 且饱和度 &lt; 60
@@ -157,8 +173,8 @@ namespace Ssp
         sealed class Meas
         {
             public int Y, H, TextLeft, TextRight, ArrowRight, Tb, RowIndex;
-            public double Apex, Body, Gap, NotchH, Slope, Resid, Bg, Bl, Ac, DAc;
-            public double? Pitch;
+            public double Apex, Body, Gap, NotchH, Slope, Resid, Bg, Bl, Ac, DAc, ArDirt;
+            public double? Pitch, ArpDirt;
         }
 
         static string F(double v, string fmt) => v.ToString(fmt, CultureInfo.InvariantCulture);
@@ -198,11 +214,15 @@ namespace Ssp
             var best = got[0];
             foreach (var x in got.Skip(1)) if (x.Resid < best.Resid) best = x;
             // 行距: 上一行(FindRows 从上往下排, 就是 rows[i - 1], 一般是 账单分类)的 &gt; 箭头中心到这一行的 &gt; 箭头中心。
-            // 底色用这一行量到的(都在同一张白卡片上)。量不到就只用第一种判法
+            // 底色用这一行量到的(都在同一张白卡片上)。量不到就只用第一种判法; 上一行箭头旁边有东西盖着(12-18)也不用
             if (best.RowIndex > 0)
             {
                 double? acp = ArrowCentre(g, rows[best.RowIndex - 1], best.Bg, W, H);
-                if (acp != null) best.Pitch = best.Ac - acp.Value;
+                if (acp != null)
+                {
+                    best.ArpDirt = ArrowDirt(g, rows[best.RowIndex - 1], best.Bg, W, H);
+                    if (best.ArpDirt.Value <= ArrowDirtMax) best.Pitch = best.Ac - acp.Value;
+                }
             }
 
             res.Measured = true;
@@ -212,6 +232,8 @@ namespace Ssp
             res.Apex = best.Apex; res.BubbleTop = best.Body; res.Gap = best.Gap; res.NotchHeight = best.NotchH;
             res.Slope = best.Slope; res.Residual = best.Resid; res.Background = best.Bg; res.BubbleGray = best.Bl;
             res.ArrowCentre = best.Ac; res.ArrowToApex = best.DAc;
+            res.ArrowDirt = best.ArDirt;
+            if (best.ArpDirt.HasValue) res.PrevArrowDirt = best.ArpDirt.Value;
             res.GapToWidth = best.Gap / W;
             res.ArrowToApexPerNotch = best.NotchH > 0 ? best.DAc / best.NotchH : 0;
             res.ArrowToApexToWidth = best.DAc / W;
@@ -252,9 +274,11 @@ namespace Ssp
             string txt = $"字底到尖角 {F(gap, "0.0")} 像素 = 页面宽的 {F(gap / W, "0.0000")}, 箭头中心到尖角 {F(dac, "0.0")} 像素 = 尖角高的 "
                          + $"{F(dac / nh, "0.00")} 倍 = 页面宽的 {F(dac / W, "0.0000")}";
             double g1 = (gap - GapFirm) / W;
-            bool firm = (g1 >= GapWidthMin || (g1 >= GapWidthMinClean && m.Resid <= CleanResidMax))
+            // 放宽那段(12-16 / 12-18): 尖角是支付宝原样画的(边很直、每行加宽 2)才放宽
+            bool clean = g1 >= GapWidthMinClean && m.Resid <= CleanResidMax && Math.Abs(m.Slope - 2.0) <= CleanSlopeTol;
+            bool firm = (g1 >= GapWidthMin || clean)
                         && (dac - ArrowFirm) / nh >= ArrowNotchMin && (dac - ArrowFirm) / W >= ArrowWidthMin;
-            // 过线但不算数(差在测量误差以内, 或者在放宽的那段但尖角边不够直) -> 判不了
+            // 过线但不算数(差在测量误差以内, 或者在放宽的那段但尖角不是原样的) -> 判不了
             bool near = gap / W >= GapWidthMinClean && dac / nh >= ArrowNotchMin && dac / W >= ArrowWidthMin;
             // 第二种(12-14): 气泡顶到 标签 箭头中心 / 行距。上一行量不到、或者不是紧挨着的(行距不在范围里)就只用第一种
             bool pfirm = false, pnear = false;
@@ -431,11 +455,42 @@ namespace Ssp
             // 第二个参照: > 箭头的中心(图标, 换字体不变)
             double? ac = ArrowCentre(g, r, bg, W, H);
             if (ac == null) { why = "箭头量不到"; return null; }
+            // 12-18: 箭头旁边有东西盖着(浮窗之类), 箭头中心量不准 -> 这一行不量
+            double dirt = ArrowDirt(g, r, bg, W, H);
+            if (dirt > ArrowDirtMax) { why = "箭头旁边有东西盖着(浮窗之类), 箭头量不准"; return null; }
             return new Meas
             {
                 Y = y0, H = h, TextLeft = xl, TextRight = xr, ArrowRight = xa, Tb = tb, Apex = apex, Body = body, Gap = gap,
-                NotchH = notchH, Slope = sl, Resid = resid, Bg = bg, Bl = bl, Ac = ac.Value, DAc = apex - ac.Value,
+                NotchH = notchH, Slope = sl, Resid = resid, Bg = bg, Bl = bl, Ac = ac.Value, DAc = apex - ac.Value, ArDirt = dirt,
             };
+        }
+
+        /// <summary>
+        /// &gt; 箭头左右两条本该是白底的空白(行带上下各多 3 行; 字和 &gt; 之间、&gt; 右边半个行高), 离字和箭头各留 H / 8(至少 2)像素,
+        /// 比 bg 暗 ArrowInk 以上的像素占比, 两条取大的。条窄于 3 像素不算。浮窗之类盖在箭头上时这里也是灰的。
+        /// 和 notch_scan._arrow_dirt 一样。
+        /// </summary>
+        static double ArrowDirt(byte[] g, Row r, double bg, int W, int H)
+        {
+            int h = r.H, m = Math.Max(2, h / 8);
+            int ya = Math.Max(0, r.Y - 3), yb = Math.Min(H, r.Y + h + 3);
+            int xr = r.ArrowLeft + r.ArrowW - 1;
+            int rx0 = xr + 1 + m;
+            var strips = new[] { (r.TextRight + 1 + m, r.ArrowLeft - m), (rx0, Math.Min(W, rx0 + Math.Max(4, h / 2))) };
+            double worst = 0;
+            foreach (var (x0, x1) in strips)
+            {
+                if (x1 - x0 < 3 || yb <= ya) continue;
+                int n = 0, cnt = 0;
+                for (int y = ya; y < yb; y++)
+                    for (int x = x0; x < x1; x++)
+                    {
+                        n++;
+                        if (bg - g[y * W + x] >= ArrowInk) cnt++;
+                    }
+                worst = Math.Max(worst, (double)cnt / n);
+            }
+            return worst;
         }
 
         /// <summary>

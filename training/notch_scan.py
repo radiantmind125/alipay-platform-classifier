@@ -107,6 +107,21 @@ r"""账单详情页 "标签  请选择 >" 下面 "为您推荐" 气泡的小尖�
   -> 字底那条: (字底到尖角 - 1) / W >= 0.0105, 或者 >= 0.009 且尖角拟合残差 <= 0.6(图没压坏才放宽); 箭头两条不变。
      不减 1 像素过线(字底那条按 0.009)但不算数的 -> 判不了(0)。
 
+服务器普查 v3(2026-12-18, 白图 895,933 张里看了 753,664 张, 量到 217,632 张)以后加的两条
+--------------------------------------------------------------------------------
+  判可疑 473 张: 469 张 111 老假图; 放宽那段多抓的 266 张全是老假图。111 正常的 4 张都是第二种判法(行距)判的:
+  1280x2772 安卓, 同一个人 11-08 一小时里 4 单, 数一模一样(行距 / W 0.0996, 同尺寸其他 1,688 张 0.1062; 按行距 0.564,
+  其他最大 0.510)。原图上有个浮窗 "Pay" 小球(半透明灰圆)盖住了 账单分类 和 标签 两个 > 箭头, 灰底比白底暗 13,
+  也算进箭头墨迹, 两个箭头中心都被拉偏, 行距 136 量成 127.5。字底到尖角 8 像素, 和同尺寸真图一样 -> 是真图, 误判。
+  1. 箭头旁边有东西盖着就不量: 箭头左右两条本该是白底的空白(字和 > 之间、> 右边半个行高, 行带上下各多 3 行),
+     比底色暗 ARROW_INK 以上的像素占比 > ARROW_DIRT_MAX(0.10)。标签 那个箭头脏 -> 这一行不量(判不了);
+     上一行那个脏 -> 不用行距。普查小图 5,758 张(真图 + 469 张老假图)最大 0.011, 本机整页 4,450 张 0.004, 那 4 张 0.70。
+  2. 放宽那段要尖角是支付宝原样画的: 残差 <= CLEAN_RESID_MAX(0.3, 原来 0.6)并且 |每行加宽 - 2| <= CLEAN_SLOPE_TOL(0.01)。
+     1408x3104 安卓(5 张, 怪尺寸)字底到尖角 0.0090~0.0098 W, 箭头两条也差一点过线, 最近一张(残差 0.43, 每行加宽 2.02)
+     离判可疑只差 0.1 像素。它们残差 0.40~0.88、每行加宽 2.020 / 1.994 / 2.085 / 2.031 / 2.035;
+     放宽那段的老假图 266 张残差 0~0.07、每行加宽 1.997~2.002(一张不少); 12-16 假图截图(缩放过)0.13 / 1.994。
+     (试过按行距要求气泡偏低: 12-07 进财假图连行距一起拉大(1200 宽 132.5, 真图 128), 按行距只有 0.515, 会再漏, 不用。)
+
 和 demo/NotchGapCheck.cs 逐步对应, 改一边要同步改另一边。
 ★ 为了和 C# 逐位一样: 灰度用 float64, 3x3 模糊自己算([1 2 1] / 4, 边上镜像 = OpenCV 默认), 直线拟合用顺序求和的公式,
   去残差最大的 20% 用稳定排序(残差一样按行号)。
@@ -152,7 +167,13 @@ GAP_FIRM = 1.0              # 再量短这么多像素也还过线才算
 # 尖角边很直(拟合残差 <= CLEAN_RESID_MAX, 图没被压坏)时, 字底到尖角这条放宽到 GAP_W_MIN_CLEAN, 箭头那两条不变。
 # 两半普查(26 万张量到的)真图多判 0 张, 111 老假图 221 -> 500 多张; 本机真图 22 万种压缩缩放 0 张(压坏的残差都 >= 0.83)。
 GAP_W_MIN_CLEAN = 0.009
-CLEAN_RESID_MAX = 0.6
+# 2026-12-18 普查: 1408x3104 安卓真图(5 张, 怪尺寸)字底到尖角 0.0090~0.0098 W、箭头两条也差一点过线(最近一张差 0.1 像素),
+# 原来的 "残差 <= 0.6" 拦不住。它们的尖角不是支付宝原样画的: 残差 0.40~0.88, 每行加宽 2.020 / 1.994 / 2.085 / 2.031 / 2.035。
+# 造假工具贴的是原样气泡: 普查里放宽那段的老假图 266 张残差 0~0.07、每行加宽 1.997~2.002; 12-16 假图截图(还缩放过)0.13 / 1.994。
+# -> 放宽那段要尖角是原样画的: 残差 <= CLEAN_RESID_MAX 并且 |每行加宽 - 2| <= CLEAN_SLOPE_TOL。老假图 266 张一张不少。
+# (试过按行距再要求气泡偏低: 12-07 进财假图把行距也拉大了(1200 宽 132.5, 真图 128), 按行距只到 0.515, 会再漏, 不用。)
+CLEAN_RESID_MAX = 0.3
+CLEAN_SLOPE_TOL = 0.01
 DAC_FIRM = 0.5
 MIN_NOTCH_H = 14            # 尖角高小于这个像素数不判: 图被缩小过
 NH_W_RANGE = (0.026, 0.040)  # 尖角高 / W 要在这个范围(真图 0.0258~0.0357, 假图 0.030~0.034), 不然不像 为您推荐 气泡
@@ -165,6 +186,11 @@ PITCH_TOP_MIN = 0.55        # (气泡顶 - 箭头中心 - PITCH_FIRM) / 行距 >
 PITCH_FIRM = 1.0            # 再量短这么多像素也还过线才算
 PITCH_W_RANGE = (0.075, 0.13)   # 行距 / W 要在这个范围(真图 0.081~0.116), 不然上一行不是紧挨着的 账单分类, 这条不用
 ARROW_INK = 12            # 算箭头中心时, 比底色暗这么多以上的才算墨迹
+# 箭头旁边有东西盖着(2026-12-18 普查: 1280x2772 安卓真图上有个浮窗 "Pay" 小球, 半透明灰圆盖住 账单分类 和 标签 两个 > 箭头,
+# 灰底比白底暗 13 也算进墨迹, 两个箭头中心都被拉偏, 行距 136 量成 127.5, 第二种判法误判 4 张):
+# 箭头左右两条空白(字和 > 之间、> 右边)里比底色暗 ARROW_INK 以上的像素占比 > ARROW_DIRT_MAX 就当箭头量不准。
+# 普查小图 5,758 张(真图 + 469 张老假图)最大 0.011, 本机整页 4,450 张 0.004, 那 4 张 0.70。
+ARROW_DIRT_MAX = 0.10
 VERDICT = {0: "CannotDetermine", 1: "Ok", 2: "Suspicious"}
 
 # 普查报表里数一数各条线以上有多少页
@@ -210,6 +236,22 @@ def _arrow_centre(g, r, bg, H):
     if tot <= 0:
         return None
     return ya + float((srow * (np.arange(len(srow)) + 0.5)).sum()) / tot
+
+
+def _arrow_dirt(g, r, bg, W, H):
+    """> 箭头左右两条本该是白底的空白(行带上下各多 3 行; 字和 > 之间、> 右边半个行高), 离字和箭头各留 h // 8(至少 2)像素,
+    比 bg 暗 ARROW_INK 以上的像素占比, 两条取大的。条窄于 3 像素不算。浮窗之类盖在箭头上时这里也是灰的。"""
+    h = r["h"]
+    m = max(2, h // 8)
+    ya, yb = max(0, r["y"] - 3), min(H, r["y"] + h + 3)
+    xr = r["arrow_left"] + r["arrow_w"] - 1
+    worst = 0.0
+    for x0, x1 in ((r["text_right"] + 1 + m, r["arrow_left"] - m), (xr + 1 + m, min(W, xr + 1 + m + max(4, h // 2)))):
+        if x1 - x0 < 3 or yb <= ya:
+            continue
+        w = bg - g[ya:yb, x0:x1]
+        worst = max(worst, float((w >= ARROW_INK).sum()) / w.size)
+    return worst
 
 
 def _bubble_below(g, r, W, H):
@@ -333,11 +375,15 @@ def _bubble_below(g, r, W, H):
     ac = _arrow_centre(g, r, bg, H)
     if ac is None:
         return None, "箭头量不到"
+    # 12-18: 箭头旁边有东西盖着(浮窗之类), 箭头中心量不准 -> 这一行不量
+    dirt = _arrow_dirt(g, r, bg, W, H)
+    if dirt > ARROW_DIRT_MAX:
+        return None, "箭头旁边有东西盖着(浮窗之类), 箭头量不准"
     # 这里的数都不取整(判的时候用); 写 CSV 时在 measure_img 里取整
     return {"y": y0, "h": h, "text_left": xl, "text_right": xr, "arrow_right": xa, "tb": tb, "apex": apex,
             "body": body, "gap": gap, "notch_h": notch_h, "slope": s, "resid": resid, "bg": bg, "bubble": bl,
             "cx_rel": (cx - xl) / max(1, xr - xl), "ac": ac, "d_ac": apex - ac,
-            "ar_gap": r["gap"], "ar_h": r["arrow_h"]}, ""
+            "ar_gap": r["gap"], "ar_h": r["arrow_h"], "ar_dirt": dirt}, ""
 
 
 def decide(m, W):
@@ -351,9 +397,11 @@ def decide(m, W):
     txt = (f"字底到尖角 {gap:.1f} 像素 = 页面宽的 {gap / W:.4f}, 箭头中心到尖角 {d_ac:.1f} 像素 = 尖角高的 {d_ac / nh:.2f} 倍"
            f" = 页面宽的 {d_ac / W:.4f}")
     g1 = (gap - GAP_FIRM) / W
-    firm = ((g1 >= GAP_W_MIN or (g1 >= GAP_W_MIN_CLEAN and m["resid"] <= CLEAN_RESID_MAX))
+    # 放宽那段(12-16 / 12-18): 尖角是支付宝原样画的(边很直、每行加宽 2)才放宽
+    clean = g1 >= GAP_W_MIN_CLEAN and m["resid"] <= CLEAN_RESID_MAX and abs(m["slope"] - 2.0) <= CLEAN_SLOPE_TOL
+    firm = ((g1 >= GAP_W_MIN or clean)
             and (d_ac - DAC_FIRM) / nh >= DAC_NH_MIN and (d_ac - DAC_FIRM) / W >= DAC_W_MIN)
-    # 过线但不算数(差在测量误差以内, 或者在放宽的那段但尖角边不够直) -> 判不了
+    # 过线但不算数(差在测量误差以内, 或者在放宽的那段但尖角不是原样的) -> 判不了
     near = gap / W >= GAP_W_MIN_CLEAN and d_ac / nh >= DAC_NH_MIN and d_ac / W >= DAC_W_MIN
     # 第二种(12-14): 气泡顶到 标签 箭头中心 / 行距。上一行量不到、或者不是紧挨着的(行距不在范围里)就只用第一种
     pitch = m.get("pitch")
@@ -412,12 +460,16 @@ def measure_img(bgr, path=""):
             res = x
     # 行距(12-14): 上一行(find_rows 从上往下排, 就是 rows[i - 1], 一般是 账单分类)的 > 箭头中心到这一行的 > 箭头中心。
     # 底色用这一行量到的(都在同一张白卡片上)。量不到就是 None, 只用第一种判法
+    # 上一行箭头旁边有东西盖着(12-18, 浮窗之类)也不用行距
     res["pitch"] = None
+    res["arp_dirt"] = None
     i = res["row_i"]
     if i > 0:
         acp = _arrow_centre(g, rows[i - 1], res["bg"], H)
         if acp is not None:
-            res["pitch"] = res["ac"] - acp
+            res["arp_dirt"] = _arrow_dirt(g, rows[i - 1], res["bg"], W, H)
+            if res["arp_dirt"] <= ARROW_DIRT_MAX:
+                res["pitch"] = res["ac"] - acp
     v, reason = decide(res, W)
     if v == 2 and _is_pinyin_page(bgr):
         # 拼音模式整个版面大一号, 没量过几张, 不判(和 111 一样只在要判可疑时才查)
@@ -439,6 +491,8 @@ def measure_img(bgr, path=""):
     out["dac_w"] = round(res["d_ac"] / W, 5)
     out["ar_gw"] = round(res["ar_gap"] / W, 5)
     out["ar_r"] = round(res["ar_gap"] / res["ar_h"], 4) if res["ar_h"] else ""
+    out["ar_dirt"] = round(res["ar_dirt"], 4)
+    out["arp_dirt"] = round(res["arp_dirt"], 4) if res["arp_dirt"] is not None else ""
     p = res["pitch"]
     out["pitch"] = round(p, 3) if p is not None else ""
     out["pitch_w"] = round(p / W, 5) if p else ""
@@ -449,7 +503,7 @@ def measure_img(bgr, path=""):
 COLS = ["path", "W", "H", "ios", "found", "why", "v", "verdict", "gap_w", "dac_nh", "dac_w", "top_p", "pitch_w", "pitch",
         "gap", "d_ac", "ac", "gap_nh", "gap_h",
         "body_w", "nh_w", "notch_h", "slope", "resid", "bg", "bubble", "cx_rel", "tb", "apex", "body", "y", "h", "text_left", "text_right",
-        "arrow_right", "ar_gap", "ar_h", "ar_gw", "ar_r", "n_cand", "reason"]
+        "arrow_right", "ar_gap", "ar_h", "ar_gw", "ar_r", "ar_dirt", "arp_dirt", "n_cand", "reason"]
 
 _CROPS = ""
 _ORIG = ""
