@@ -19,7 +19,7 @@ namespace Ssp.AmountSizeTest
     ///   dotnet run -c Release -- 图或目录或@清单 [...] [--out 结果.csv] [--table 尺寸表.csv]
     ///
     ///   给的是文件就逐张打印; 给的是目录(递归)或 @清单(一行一个路径)就只打印可疑的和汇总。
-    ///   --table: 只为了和 Python 逐张比, 把 W,H,Z,L,D 一行一个尺寸加进检查里的尺寸表(有表头)。
+    ///   --table: 只为了和 Python 逐张比, 用 W,H,Zlo,Zhi,L,D 一行一个尺寸(有表头)换掉检查里的尺寸表。
     ///   csv 的列名和 training/amount_size_check.py --csv 的输出一样, 可以逐列比(没量到的格子留空)。
     ///   退出码: 0 = 跑完; 2 = 参数不对。
     /// </summary>
@@ -46,13 +46,13 @@ namespace Ssp.AmountSizeTest
             if (tableCsv != null)
             {
                 var f = typeof(AmountSizeCheck).GetField("Table", BindingFlags.NonPublic | BindingFlags.Static);
-                var t = (Dictionary<(int W, int H), (int Z, int L, int D)>)f!.GetValue(null)!;
+                var t = (Dictionary<(int W, int H), (int Zlo, int Zhi, int L, int D)>)f!.GetValue(null)!;
                 t.Clear();
                 foreach (var line in File.ReadAllLines(tableCsv).Skip(1))
                 {
                     var p = line.Trim().Split(',');
-                    if (p.Length < 5) continue;
-                    t[(int.Parse(p[0]), int.Parse(p[1]))] = (int.Parse(p[2]), int.Parse(p[3]), int.Parse(p[4]));
+                    if (p.Length < 6) continue;
+                    t[(int.Parse(p[0]), int.Parse(p[1]))] = (int.Parse(p[2]), int.Parse(p[3]), int.Parse(p[4]), int.Parse(p[5]));
                 }
                 Console.WriteLine($"尺寸表换成 {tableCsv}: {t.Count} 个尺寸");
             }
@@ -97,7 +97,7 @@ namespace Ssp.AmountSizeTest
             var all = results.OrderBy(t => t.path, StringComparer.Ordinal).ToList();
             foreach (var (path, err, w, h, r) in all)
                 if (!many || r.Verdict == AmountSizeVerdict.Suspicious)
-                    Console.WriteLine($"{(err != "" ? err : r.Verdict.ToString()),-15} 0高 {r.ZeroHeight,3} 真图 {r.NormalZero,3}  logo {r.Logo,3}  D {r.Stack,3}  " +
+                    Console.WriteLine($"{(err != "" ? err : r.Verdict.ToString()),-15} 0高 {r.ZeroHeight,3} 真图 {r.NormalZeroLow,3}~{r.NormalZeroHigh,-3}  logo {r.Logo,3}  D {r.Stack,3}  " +
                                       $"{w}x{h}  {path}\n                {r.Reason}");
 
             Console.WriteLine();
@@ -110,10 +110,10 @@ namespace Ssp.AmountSizeTest
             if (outCsv != null)
             {
                 using var o = new StreamWriter(outCsv, false, new UTF8Encoding(true));
-                o.WriteLine("path,err,W,H,v,reason,found,Z,Lm,Dm,L,D,n0,h0,dig_core,mi_h,mi_core");
+                o.WriteLine("path,err,W,H,v,reason,found,Zlo,Zhi,Lm,Dm,L,D,n0,h0,dig_core,mi_h,mi_core");
                 foreach (var (path, err, w, h, r) in all)
                     o.WriteLine(string.Join(",", Csv(path), Csv(err), w, h, (int)r.Verdict, Csv(r.Reason), r.Found ? "1" : "",
-                        N(r.NormalZero), N(r.NormalLogo), N(r.NormalStack), N(r.Logo), N(r.Stack),
+                        N(r.NormalZeroLow), N(r.NormalZeroHigh), N(r.NormalLogo), N(r.NormalStack), N(r.Logo), N(r.Stack),
                         r.ZeroHeight > 0 || r.ZeroCount > 0 ? r.ZeroCount.ToString() : (r.Reason.Contains("没有 0") ? "0" : ""),
                         N(r.ZeroHeight), M(r.DigitCore), M(r.MinusHeight), M(r.MinusCore)));
                 Console.WriteLine($"csv -> {outCsv}");
