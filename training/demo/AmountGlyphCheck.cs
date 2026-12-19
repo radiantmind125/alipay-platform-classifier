@@ -43,6 +43,9 @@ namespace Ssp
     /// 相关系数几乎都 &gt;= 0.95; 换了字体就对不上(上面那批假图 0.80 ~ 0.86)。
     /// 真图有一种变体: 大字版式(logo 宽约 14% 屏宽)的金额是加粗的 -&gt; 每个模板再加 2 个加粗版, 大字版式真图回到 0.98。
     /// 本机测试: 633 张真图做 JPEG 质量 90 / 75 / 60 / 40、缩到 0.75 / 0.5、放大 1.25, 最低 0.931; 换字体的假图最高 0.861。
+    /// 门槛(服务器白图整池 89.6 万张普查后定的): 原门槛 0.90 判 2 的 278 张逐张看过都是假图, 但 0.90 ~ 0.93 里有真图、余量不够
+    /// (安卓有一种真的 5 只有 0.91 ~ 0.95; 一张像真图的 -300.00 的 3 是 0.910, 再存一次 JPEG 质量 70 掉到 0.888)
+    /// -&gt; 最像 5 的数字 &lt; 0.85 判可疑, 别的数字 &lt; 0.88 判可疑。整池判 2 = 257 张, 都是看过的假图。
     /// 字号不对但字体对的假图(1221 / 1223)这里是 1, 那是 AmountSizeCheck 的事。
     ///
     /// 做法(和 training/amount_glyph_check.py 一步一步对应, 改一边要同步改另一边):
@@ -63,15 +66,18 @@ namespace Ssp
     ///     (宽 round(框宽 * 48 / 框高), 最多 64, INTER_AREA), 放进 48 x 64 水平居中。一共 48 个。
     /// 10. 每个数字: 画布四周补 3 像素 0, 和 48 个模板 TM_CCOEFF_NORMED 取最大值 = 这个数字的分。
     ///     有一个块 &lt; 0.60(和哪个数字都不像, 不是一串数字)-&gt; 不判。
-    /// 11. 最差的数字分 &lt; 0.90 -&gt; 可疑; 否则正常。
+    /// 11. 有数字的分 &lt; 门槛 -&gt; 可疑; 否则正常。门槛: 最像 5 的 0.85, 别的 0.88;
+    ///     理由里报不过门槛的数字里分最低的那个(同分按 最像的数字、位置 排)。
     ///
     /// 和分辨率无关(不用尺寸表), 缩过的图也能判。只读入参, 模板只在第一次调用时建一次(之后只读), 可多线程调用。
     /// 从文件读图请用 ImreadModes.Color。
     /// </summary>
     public static class AmountGlyphCheck
     {
-        /// <summary>最差的数字和支付宝金额字体的相似度 &lt; 这个值判可疑。</summary>
-        public const double FlagScore = 0.90;
+        /// <summary>数字和支付宝金额字体的相似度 &lt; 这个值判可疑(最像 5 的数字用 FlagScore5)。</summary>
+        public const double FlagScore = 0.88;
+        /// <summary>最像 5 的数字相似度 &lt; 这个值判可疑(安卓有一种真的 5 只有 0.91 ~ 0.95)。</summary>
+        public const double FlagScore5 = 0.85;
         /// <summary>有块的相似度 &lt; 这个值(和哪个数字都不像, 比如 ¥ / 汉字)不判。</summary>
         public const double NotDigitScore = 0.60;
         /// <summary>每个数字块高 * 100 &gt;= 这个值 * 最高块, 不然不判(高低不齐, 不像一串数字)。</summary>
@@ -641,12 +647,23 @@ namespace Ssp
                 res.Reason = $"金额里第 {worst.Idx + 1} 个块和哪个数字都不像(相似度 {worst.S.ToString("F3", ci)}), 不判"; return res;
             }
 
-            // 11. 判
-            if (worst.S < FlagScore)
+            // 11. 判: 有数字的分 < 门槛(最像 5 的 FlagScore5, 别的 FlagScore)-> 可疑, 报不过门槛的里分最低的那个
+            bool hasBad = false;
+            var bad = sc[0];
+            foreach (var t in sc)
+            {
+                if (t.S >= (t.Like == '5' ? FlagScore5 : FlagScore)) continue;
+                if (!hasBad || t.S < bad.S || (t.S == bad.S && (t.Like < bad.Like || (t.Like == bad.Like && t.Idx < bad.Idx))))
+                {
+                    bad = t;
+                    hasBad = true;
+                }
+            }
+            if (hasBad)
             {
                 res.Verdict = AmountGlyphVerdict.Suspicious;
-                res.Reason = $"可疑: 金额数字字形和支付宝金额字体对不上, 第 {worst.Idx + 1} 个数字(最像 {worst.Like})相似度 " +
-                             $"{worst.S.ToString("F3", ci)}(真图 >= 0.93, 换了字体的假图 0.80 ~ 0.86, < {FlagScore.ToString("F2", ci)} 判可疑)";
+                res.Reason = $"可疑: 金额数字字形和支付宝金额字体对不上, 第 {bad.Idx + 1} 个数字(最像 {bad.Like})相似度 " +
+                             $"{bad.S.ToString("F3", ci)}(真图一般 >= 0.93; < {FlagScore.ToString("F2", ci)} 判可疑, 5 是 < {FlagScore5.ToString("F2", ci)})";
             }
             else
             {
