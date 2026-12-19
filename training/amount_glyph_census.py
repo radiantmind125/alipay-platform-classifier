@@ -1,10 +1,11 @@
 r"""白图 账单详情 AmountGlyphCheck(金额字形 / 字体对比)普查(2026-12-19, 经理 字体对比)。
 
 把 amount_glyph_check.py 的 check_bgr(和 AmountGlyphCheck.cs 一步一步对应)原样跑在服务器整个白图池上:
-- 每张一行 csv(边跑边写): 判几、理由、logo、D、数字高、能看的数字个数 / 不看的块数、最差 / 第二差的数字分、每个数字的分、
+- 每张一行 csv(边跑边写): 判几、理由、logo、D、数字高、比过的数字个数、最差 / 第二差的数字分、每个数字的分、
   文件尾巴里有没有相册编辑记录;
 - 判 2 的原图全部拷出来逐张看(FLAG);
-- 看余量 / 看漏掉的东西, 各随机拷一部分: NEAR(最差分 0.90 ~ 0.93 没判)、LOW95(0.93 ~ 0.95)、SKIP(有块因为太宽或不像数字没看)、
+- 看余量 / 看漏掉的东西, 各随机拷一部分: NEAR(最差分 0.90 ~ 0.93 没判)、LOW95(0.93 ~ 0.95)、
+  STRUCT(金额不像一串数字不判的: 块太宽 / 高低不齐 / 没有小数点后两位 / 有块和哪个数字都不像)、
   LOGO(logo 太大不判的)、BIGL(大字版式 logo 13% ~ 16% 屏宽, 判 1 的)、SAMPLE(随便判 1 的)。
 原图拷贝的文件名: 档_宽x高_s最差分_最像的数字_e有没有编辑记录_原文件名。
 最后打印最差分的分布、按分辨率汇总判 2 的张数, 打印 AGC_CENSUS_DONE。
@@ -39,9 +40,10 @@ import amount_glyph_check as agc  # noqa: E402
 
 EXTS = (".jpg", ".jpeg", ".png")
 EDIT_MARK = b'"hasContentEdit":true'
-COLS = ["path", "err", "W", "H", "v", "reason", "found", "L", "D", "hmax", "nd", "nskip", "smin", "s2", "wl", "wk",
+COLS = ["path", "err", "W", "H", "v", "reason", "found", "L", "D", "hmax", "nd", "smin", "s2", "wl", "wk",
         "scores", "edit", "sec"]
-GROUPS = ("NEAR", "LOW95", "SKIP", "LOGO", "BIGL", "SAMPLE")
+GROUPS = ("NEAR", "LOW95", "STRUCT", "LOGO", "BIGL", "SAMPLE")
+STRUCT_WHY = ("块太宽", "高低不齐", "小数点后两位", "和哪个数字都不像")
 
 
 def _init_worker():
@@ -107,16 +109,15 @@ def group_of(r):
             return "NEAR"
         if s is not None and s < 0.95:
             return "LOW95"
-        if (_i(r.get("nskip")) or 0) > 0:
-            return "SKIP"
         L, W = _i(r.get("L")), _i(r.get("W"))
         if L is not None and W and 13 * W <= L * 100 <= 16 * W:
             return "BIGL"
         return "SAMPLE"
-    if v == "0":
-        if (_i(r.get("nskip")) or 0) > 0:
-            return "SKIP"
-        if "logo" in str(r.get("reason", "")) and r.get("found") == 1:
+    if v == "0" and r.get("found") == 1:
+        why = str(r.get("reason", ""))
+        if any(t in why for t in STRUCT_WHY):
+            return "STRUCT"
+        if "logo" in why:
             return "LOGO"
     return None
 
@@ -136,7 +137,7 @@ def main():
     paths = _inputs(a.inputs)
     random.Random(a.seed).shuffle(paths)
     print(f"images found {len(paths)}", flush=True)
-    caps = {"NEAR": a.max_near, "LOW95": 100, "SKIP": 100, "LOGO": 60, "BIGL": 60, "SAMPLE": 60}
+    caps = {"NEAR": a.max_near, "LOW95": 100, "STRUCT": 150, "LOGO": 60, "BIGL": 60, "SAMPLE": 60}
 
     t0 = time.time()
     n = n_err = 0

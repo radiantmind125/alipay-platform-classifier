@@ -22,16 +22,19 @@ AmountSizeCheck 只量字号(金额里 0 的高)。12-19 本机 4.25 万张图�
    金额裁块转灰度, 底色 / 对比 C, v = clamp(底色 - 灰度, 0, C), v * 2 >= C 做 8 连通块, 数字 = 高 * 4 >= 3 * 最高块 且 宽 * 2 < 3 * 高。
 6. logo L(行带高和宽取大)* 100 > 16 * W 不判(不是标准账单详情: 有的页 logo 那一行是整行宽, 金额里还带 ¥);
    最高的数字块 < 20 像素不判。
-7. 每个数字块: 外接框四周扩 1 像素(不出裁块), 块掩码 3x3 膨胀 1 次, 软墨 = v / C * 掩码(float);
+7. 金额要像一串数字, 不像就不判(防止 logo / 名字 / 金额 那一摞找错行, 把名字里的汉字当成数字):
+   每个数字块 宽 * 10 <= 9 * 高(单个数字; 真图最宽的 4 是 0.69), 高 * 100 >= 85 * 最高块(真图最矮的 1 是 94%);
+   有小数点: 不是数字的小块(宽、高都 <= 最高块 / 3), 底边和数字底边(下中位数)差 <= 最高块 / 6,
+   它右边正好 2 个数字、左边至少 1 个数字(支付宝金额都是 小数点后两位)。
+8. 每个数字块: 外接框四周扩 1 像素(不出裁块), 块掩码 3x3 膨胀 1 次, 软墨 = v / C * 掩码(float);
    按 s = 48 / 块高 缩放(INTER_AREA): 新高 = 48 + round(上下扩出的行 * s), 新宽 = round(框宽 * s), 去掉上面扩出的
    round(上扩 * s) 行, 取 48 行(不够补 0); 放进 48 x 64 画布水平居中(太宽从两边各裁一半)。round = 四舍五入(整数算)。
-8. 模板: 16 个 48 x 64(下面 TEMPLATES_PNG_B64, 灰度 PNG 横排, 值 / 255), 标签 0000112345678999;
+9. 模板: 16 个 48 x 64(下面 TEMPLATES_PNG_B64, 灰度 PNG 横排, 值 / 255), 标签 0000112345678999;
    每个模板再做 加粗 1 / 加粗 2: 四周补 4 像素 0, 3x3 椭圆膨胀 1 / 2 次, > 0.15 的外接框裁出来,
    按高缩到 48(宽 round(框宽 * 48 / 框高), 最多 64, INTER_AREA), 放进 48 x 64 水平居中。一共 48 个。
-9. 每个数字: 画布四周补 3 像素 0, 和 48 个模板做 TM_CCOEFF_NORMED, 取最大值 = 这个数字的分(NaN 当 0)。
-   块宽 * 10 > 9 * 块高(不是单个数字, 比如两个字粘在一起)或 分 < 0.60(不像任何数字, 比如 ¥)-> 这个块不看。
-   能看的数字 < 2 个 -> 不判。
-10. 最差的数字分 < 0.90 -> 2 可疑(金额数字字形和支付宝金额字体对不上); 否则 1 正常。
+10. 每个数字: 画布四周补 3 像素 0, 和 48 个模板做 TM_CCOEFF_NORMED, 取最大值 = 这个数字的分(NaN 当 0)。
+   有一个块 < 0.60(和哪个数字都不像, 不是一串数字)-> 不判。
+11. 最差的数字分 < 0.90 -> 2 可疑(金额数字字形和支付宝金额字体对不上); 否则 1 正常。
 
 返回: v 0 判不了 / 1 正常 / 2 可疑(和别的检查一样 Ok=1 Suspicious=2 CannotDetermine=0)。
 
@@ -49,8 +52,9 @@ import sys
 import numpy as np
 
 FLAG_SCORE = 0.90        # 最差的数字分 < 0.90 判可疑
-NOT_DIGIT_SCORE = 0.60   # 分 < 0.60 的块不像任何数字, 不看
+NOT_DIGIT_SCORE = 0.60   # 有块的分 < 0.60(和哪个数字都不像)不判
 MIN_DIGIT_H = 20         # 最高的数字块 < 20 像素不判
+MIN_H_PCT = 85           # 每个数字块高 * 100 >= 85 * 最高块, 不然不判(高低不齐)
 LOGO_MAX_PCT = 16        # logo * 100 > 16 * 屏宽 不判
 GH, GW, PAD = 48, 64, 3
 INK = 200
@@ -391,28 +395,46 @@ def check_bgr(img):
         r["reason"] = f"金额数字只有 {hmax} 像素高, 太小不判"
         return r
 
-    # 7 ~ 9. 每个数字和模板比
-    vf = v.astype(np.float32)
-    sc, skip = [], 0
+    # 7. 金额像一串数字: 每块是单个数字、高低齐; 有小数点, 小数点后正好两个数字
     for c in digits:
         if c[2] * 10 > 9 * c[3]:
-            skip += 1
+            r["reason"] = "金额里有块太宽(不像单个数字, 比如字粘在一起), 不判"
+            return r
+        if c[3] * 100 < MIN_H_PCT * hmax:
+            r["reason"] = "金额里的字高低不齐(不像一串数字), 不判"
+            return r
+    bots = sorted(c[1] + c[3] for c in digits)
+    mb = bots[(len(bots) - 1) // 2]
+    dset = {c[4] for c in digits}
+    point = False
+    for c in cs:
+        if c[4] in dset or c[2] * 3 > hmax or c[3] * 3 > hmax or abs(c[1] + c[3] - mb) * 6 > hmax:
             continue
-        s, j = glyph_score(norm_glyph(vf, lab, c, C))
-        if s < NOT_DIGIT_SCORE:
-            skip += 1
-            continue
-        sc.append((s, LABELS[j // 3], len(sc)))
-    r["nd"], r["nskip"] = len(sc), skip
-    r["scores"] = "/".join(f"{s:.3f}" for s, _, _ in sc)
-    if len(sc) < 2:
-        r["reason"] = "像数字的块不够两个, 不判"
+        right = sum(1 for d in digits if d[0] > c[0])
+        left = sum(1 for d in digits if d[0] < c[0])
+        if right == 2 and left >= 1:
+            point = True
+            break
+    if not point:
+        r["reason"] = "金额不是 小数点后两位 的样子(没找到小数点), 不判"
         return r
+
+    # 8 ~ 10. 每个数字和模板比
+    vf = v.astype(np.float32)
+    sc = []
+    for k, c in enumerate(digits):
+        s, j = glyph_score(norm_glyph(vf, lab, c, C))
+        sc.append((s, LABELS[j // 3] if j >= 0 else "?", k))
+    r["nd"] = len(sc)
+    r["scores"] = "/".join(f"{s:.3f}" for s, _, _ in sc)
     worst = min(sc)
     srt = sorted(s for s, _, _ in sc)
     r["smin"], r["s2"], r["wl"], r["wk"] = worst[0], srt[1], worst[1], worst[2]
+    if worst[0] < NOT_DIGIT_SCORE:
+        r["reason"] = f"金额里第 {worst[2] + 1} 个块和哪个数字都不像(相似度 {worst[0]:.3f}), 不判"
+        return r
 
-    # 10. 判
+    # 11. 判
     if worst[0] < FLAG_SCORE:
         r["v"] = 2
         r["reason"] = (f"可疑: 金额数字字形和支付宝金额字体对不上, 第 {worst[2] + 1} 个数字(最像 {worst[1]})相似度 "
@@ -443,7 +465,7 @@ def _csv(s):
     return '"' + s.replace('"', '""') + '"' if ("," in s or '"' in s) else s
 
 
-COLS = ("found", "L", "D", "hmax", "nd", "nskip", "smin", "s2", "wl", "wk", "scores")
+COLS = ("found", "L", "D", "hmax", "nd", "smin", "s2", "wl", "wk", "scores")
 
 
 def main():
