@@ -44,12 +44,14 @@ namespace Ssp
     /// logo 不变。所以只在 logo 是这个分辨率的标准大小时判:
     ///   偏小 = 金额同时比 (1) 这个尺寸真图常见的最小 0 高 Zlo 矮 &gt;= 3 像素、并且 &gt;= 4%;
     ///                     (2) 按本页 名字底到交易成功底 D 折算, 也比真图矮 &gt;= 4%(苹果改小字体时 D 也小, 不判)。
-    ///   偏大 = 0 比真图常见的最大 0 高 Zhi 高 &gt;= 3 像素、并且 &gt;= 4%, 而且 D 在真图 Dm 的 98%~102%
-    ///          (苹果更大字体时 D 也大, 不判)。
+    ///   偏大 = 0 比真图常见的最大 0 高 Zhi 高 &gt;= 3 像素、并且 &gt;= 4%, 而且 D 在真图 Dm 的 98%~102%,
+    ///          而且按 D 折算也大 &gt;= 4%(苹果更大字体时 D 也大, 不判; 整页一起放大一点的机型也不判)。
     /// 只量金额里的 0: 0 上下都是圆的, 比 1 / 4 / 7 高 2 像素左右。
-    /// 负号颜色不用尺寸表: 支付宝负号和数字同一个颜色 #333(真图负号最多比数字深 7, JPEG 质量 40、缩到一半也一样)。
+    /// 负号颜色不用尺寸表: 支付宝负号和数字同一个颜色 #333。服务器 72.7 万张真图: 宽 &gt;= 1000 的负号最多比数字深 7,
+    /// 宽 700~999 最多深 9, 宽 &lt; 700 的小图笔画细、最多深 11, 所以宽 &lt; 700 不看负号, 深 &gt;= 16 才判(1223 深 24)。
     /// 尺寸表: 12-19 服务器白图普查(89.6 万张, 73.6 万张量到 账单详情), 137 个尺寸, 占有 0 页的 99%;
     /// 同一分辨率有的机型金额小 1~3 像素(比如 1156x2510 有 68 和 70 两档), 所以存常见的最小 / 最大两个值。
+    /// 定稿普查(整池 89.6 万张跑这套判法): 判 2 的 168 张原图逐张看过, 全是改过的图; 系统字号调大调小的几千张真图一张没判。
     /// 表里没有的尺寸(新手机)字号不判, 负号照样判。支付宝改版改了金额字号的话, 表要重新普查。
     ///
     /// 做法(和 training/amount_size_check.py 一步一步对应, 改一边要同步改另一边):
@@ -62,12 +64,13 @@ namespace Ssp
     ///     v = clamp(底色 - 灰度, 0, C); v * 2 &gt;= C 做 8 连通块(面积 &gt;= 2); 数字 = 高 * 4 &gt;= 3 * 最高块 且 宽 * 2 &lt; 3 * 高。
     ///  6. 负号颜色: 笔画芯 = 块掩码(外接框里)3x3 腐蚀 2 次后的像素(剩不到 4 个只腐蚀 1 次, 再不到 2 个用整块)。
     ///     数字芯 = 所有数字块芯像素灰度的下中位数。负号 = 最左边的块, 不是数字, 宽 &gt; 2 * 高, 高 * 10 &lt; 3 * 最高块;
-    ///     高 &gt;= 4 才量, 负号芯 = 它芯像素的下中位数。数字芯在 38~64 且 负号芯 + 12 &lt;= 数字芯 -&gt; 可疑(不看尺寸表)。
+    ///     高 &gt;= 4 才量, 负号芯 = 它芯像素的下中位数。图宽 &gt;= 700 且 数字芯在 38~64 且 负号芯 + 16 &lt;= 数字芯
+    ///     -&gt; 可疑(不看尺寸表)。
     ///  7. 分辨率不在表里, 字号不判。logo 要在表里标准大小的 98%~102%, 不然不判。
     ///  8. 0: 数字块外接框里, 不是这个块的像素做 4 连通块, 不碰框边的是洞; 正好一个洞, 洞高 * 2 &gt;= 块高,
     ///     |洞上沿 * 2 + 洞高 - 块高| * 100 &lt;= 16 * 块高, 块宽在块高的 50%~80%。h0 = 0 的高的下中位数; 没有 0 不判。
     ///  9. 偏小 = h0 + 3 &lt;= Zlo 且 h0 * 100 &lt;= 96 * Zlo 且 h0 * Dm * 100 &lt;= 96 * Zlo * D;
-    ///     偏大 = h0 &gt;= Zhi + 3 且 h0 * 100 &gt;= 104 * Zhi 且 |D - Dm| * 100 &lt;= 2 * Dm。
+    ///     偏大 = h0 &gt;= Zhi + 3 且 h0 * 100 &gt;= 104 * Zhi 且 |D - Dm| * 100 &lt;= 2 * Dm 且 h0 * Dm * 100 &gt;= 104 * Zhi * D。
     ///
     /// ★ 传上传的原图(不要先缩小): 尺寸表按原图分辨率查, 缩过的图不在表里, 返回 0。
     /// 只读入参, 无静态可变状态, 可多线程调用。从文件读图请用 ImreadModes.Color。
@@ -84,12 +87,16 @@ namespace Ssp
         public const int BigPixels = 3;
         /// <summary>并且 h0 * 100 &gt;= 这个值 * Zhi。</summary>
         public const int BigPercent = 104;
+        /// <summary>按 名字底到交易成功底 折算也要大: h0 * Dm * 100 &gt;= 这个值 * Zhi * D。</summary>
+        public const int BigRelativePercent = 104;
         /// <summary>判偏大时 名字底到交易成功底 要在真图的 (100 - 这个值)% ~ (100 + 这个值)%。</summary>
         public const int StackTolerancePercent = 2;
         /// <summary>logo 要在标准大小的 (100 - 这个值)% ~ (100 + 这个值)%。</summary>
         public const int LogoTolerancePercent = 2;
         /// <summary>负号笔画芯 + 这个值 &lt;= 数字笔画芯 判可疑。</summary>
-        public const int MinusDarker = 12;
+        public const int MinusDarker = 16;
+        /// <summary>图宽这么多像素以上才看负号颜色(小图笔画细, 真图负号也会深到 11)。</summary>
+        public const int MinusMinWidth = 700;
         /// <summary>负号高这么多像素以上才量颜色。</summary>
         public const int MinusMinHeight = 4;
         /// <summary>数字笔画芯在这个范围(#333 = 51)才看负号。</summary>
@@ -485,7 +492,7 @@ namespace Ssp
                     res.MinusCore = Kth(hm, (nm + 1) / 2 - 1);
                 }
             }
-            if (res.MinusCore >= 0 && CoreLow <= digCore && digCore <= CoreHigh && res.MinusCore + MinusDarker <= digCore)
+            if (res.MinusCore >= 0 && W >= MinusMinWidth && CoreLow <= digCore && digCore <= CoreHigh && res.MinusCore + MinusDarker <= digCore)
             {
                 res.Verdict = AmountSizeVerdict.Suspicious;
                 res.Reason = $"可疑: 负号比数字深, 负号笔画灰度 {res.MinusCore}, 数字 {digCore}" +
@@ -519,7 +526,8 @@ namespace Ssp
             bool small = h0 + SmallPixels <= Zlo && h0 * 100 <= SmallPercent * Zlo;
             bool rel = (long)h0 * Dm * 100 <= (long)RelativePercent * Zlo * D;
             bool big = h0 >= Zhi + BigPixels && h0 * 100 >= BigPercent * Zhi;
-            bool stackOk = Math.Abs(D - Dm) * 100 <= StackTolerancePercent * Dm;
+            bool stackOk = Math.Abs(D - Dm) * 100 <= StackTolerancePercent * Dm
+                           && (long)h0 * Dm * 100 >= (long)BigRelativePercent * Zhi * D;
             string zt = Zlo == Zhi ? Zlo.ToString() : $"{Zlo}~{Zhi}";
             if (small && rel)
             {
