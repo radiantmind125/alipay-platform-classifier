@@ -487,6 +487,8 @@ namespace Ssp
             // 3. 缩小找格子
             int Ws = Math.Min(DsW, W);
             int Hs = (int)(H * (double)Ws / W + 0.5);
+            // 缩小后不到 500 个像素(极扁的图, 比如 1000x2), 卡片肯定不到 500, 结果和下面一样; 先返回, 免得缩成 0 高报错
+            if ((long)Ws * Hs < 500) { res.Reason = "卡片太小"; return res; }
             double[] zs, ms;
             {
                 var zl = new float[N];

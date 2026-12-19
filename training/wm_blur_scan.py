@@ -276,6 +276,10 @@ def measure_img(bgr, path=""):
     # ---- 1. 缩小找格子
     Ws = min(DS_W, W)
     Hs = int(H * Ws / W + 0.5)
+    if Ws * Hs < 500:
+        # 缩小后不到 500 个像素(极扁的图, 比如 1000x2), 卡片肯定不到 500, 结果和下面一样; 先返回, 免得缩成 0 高报错
+        out["why"] = "卡片太小"
+        return out
     zl = np.where(C, layer, np.float32(0))
     if Ws < W:
         zs = cv2.resize(zl, (Ws, Hs), interpolation=cv2.INTER_AREA).astype(np.float64)
